@@ -19,3 +19,4 @@
   - [porting](porting.md)
   - [configuration](configuration.md)
   - [API](api.md)
+  - [testing guideline](testing-guideline.md)

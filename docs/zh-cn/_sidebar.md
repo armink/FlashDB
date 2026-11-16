@@ -19,3 +19,4 @@
   - [移植](zh-cn/porting.md)
   - [配置](zh-cn/configuration.md)
   - [API](zh-cn/api.md)
+  - [测试指导方针](zh-cn/testing-guideline.md)

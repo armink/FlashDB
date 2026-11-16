@@ -86,6 +86,11 @@ change for devices already in the field.
 **Every change must ship its tests in the same PR. A `src/` change without a matching test
 change must be called out.** This is a hard requirement of this repository, not a suggestion.
 
+Design rules for the tests themselves are in `docs/testing-guideline.md`: every guarantee
+needs an invariant or an oracle, boundaries are derived from the decisions in the code, and
+a failing case reports a coordinate. A case that only passes (never proven to fail before the
+fix) does not count as closure.
+
 How to judge:
 
 - A change under `src/` with no corresponding change in `tests/fdb_kvdb_tc.c` or

@@ -73,6 +73,8 @@ So:
 4. When header layout changes, update the `_TKV_*` macros in the tests too, otherwise cases
    compute wrong addresses and pass silently.
 5. Before committing, make sure no case was left unregistered (missing `UTEST_UNIT_RUN`).
+6. Follow `docs/testing-guideline.md`: every guarantee needs an invariant or an oracle, and
+   a failing case must report a coordinate, not a story.
 
 ## Code style
 
