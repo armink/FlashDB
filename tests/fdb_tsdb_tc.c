@@ -78,6 +78,7 @@ static struct fdb_tsdb test_tsdb;
 static struct tkit_storage test_tsdb_storage;
 static struct tkit_storage issue_249_storage;
 static struct tkit_storage issue_457_storage;
+static struct tkit_storage issue_291_storage;
 static int cur_times = 0;
 static struct test_tls_sector test_secs_info[10];
 static fdb_time_t test_db_start_time = 0x7FFFFFFF, test_db_end_time = 0;
@@ -623,6 +624,81 @@ static void test_fdb_github_issue_457(void)
     uassert_true(fdb_tsdb_deinit(&issue_457_tsdb) == FDB_NO_ERR);
 }
 
+/*
+ * issue #291: after a reboot with every sector FULL (non-rollover), fdb_tsdb_init()
+ * must pick a valid current sector instead of FDB_DATA_UNUSED and restore last_time.
+ */
+#define TEST_TS291_DIR         "fdb_ts291"
+#define TEST_TS291_NAME        "fdb_ts291"
+#define TEST_TS291_BLOB_SIZE   256
+
+static struct fdb_tsdb issue_291_tsdb;
+
+static void test_fdb_github_issue_291(void)
+{
+    uint32_t sec_size = TEST_SECTOR_SIZE, db_size = TEST_SECTOR_SIZE * 2, max_len = TEST_TS291_BLOB_SIZE;
+    rt_bool_t flag_not_format = false;
+    bool rollover = false;
+    struct fdb_blob blob;
+    uint8_t payload[TEST_TS291_BLOB_SIZE];
+    fdb_err_t result;
+    fdb_time_t last_time = 0, read_time = 0;
+    size_t written = 0, count;
+
+    memset(payload, 0x5A, sizeof(payload));
+    memset(&issue_291_tsdb, 0, sizeof(struct fdb_tsdb));
+    tkit_storage_init(&issue_291_storage, TEST_TS291_DIR, sec_size, db_size);
+    uassert_true(tkit_storage_format(&issue_291_storage));
+    tkit_storage_apply(&issue_291_storage, (fdb_db_t)&issue_291_tsdb);
+    fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT, &flag_not_format);
+
+    uassert_true(fdb_tsdb_init(&issue_291_tsdb, TEST_TS291_NAME, TEST_TS291_DIR,
+            get_time, max_len, NULL) == FDB_NO_ERR);
+    fdb_tsl_clean(&issue_291_tsdb);
+    cur_times = 0;
+    fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_SET_ROLLOVER, &rollover);
+
+    do {
+        result = fdb_tsl_append(&issue_291_tsdb, fdb_blob_make(&blob, payload, sizeof(payload)));
+        if (result == FDB_NO_ERR) {
+            written++;
+            last_time = cur_times;
+        }
+    } while (result == FDB_NO_ERR && written < 256);
+
+    /* the last append must stop because every sector is FULL */
+    uassert_true(result == FDB_SAVED_FULL);
+    uassert_true(written > 0);
+    uassert_true(fdb_tsl_query_count(&issue_291_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == written);
+
+    /* reboot simulation with every sector FULL */
+    uassert_true(fdb_tsdb_deinit(&issue_291_tsdb) == FDB_NO_ERR);
+    flag_not_format = true;
+    memset(&issue_291_tsdb, 0, sizeof(struct fdb_tsdb));
+    tkit_storage_apply(&issue_291_storage, (fdb_db_t)&issue_291_tsdb);
+    fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT, &flag_not_format);
+    uassert_true(fdb_tsdb_init(&issue_291_tsdb, TEST_TS291_NAME, TEST_TS291_DIR,
+            get_time, max_len, NULL) == FDB_NO_ERR);
+
+    /* the reopened database must still expose every record and the last timestamp */
+    fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_GET_LAST_TIME, &read_time);
+    uassert_true(read_time == last_time);
+    count = fdb_tsl_query_count(&issue_291_tsdb, 0, INT32_MAX, FDB_TSL_WRITE);
+    uassert_true(count == written);
+
+    /* still non-rollover: the database is full but must stay readable and uncorrupted */
+    fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_SET_ROLLOVER, &rollover);
+    uassert_true(fdb_tsl_append(&issue_291_tsdb, fdb_blob_make(&blob, payload, sizeof(payload))) == FDB_SAVED_FULL);
+    uassert_true(fdb_tsl_query_count(&issue_291_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == written);
+    /*
+     * Appending with rollover enabled is not covered here: update_sec_status()
+     * still short-circuits on a FULL current sector, which is a separate issue
+     * from the invalid cur_sector this fix addresses.
+     */
+
+    uassert_true(fdb_tsdb_deinit(&issue_291_tsdb) == FDB_NO_ERR);
+}
+
 static void testcase(void)
 {
     UTEST_UNIT_RUN(test_fdb_tsdb_init_ex);
@@ -638,6 +714,7 @@ static void testcase(void)
 
     UTEST_UNIT_RUN(test_fdb_github_issue_249);
     UTEST_UNIT_RUN(test_fdb_github_issue_457);
+    UTEST_UNIT_RUN(test_fdb_github_issue_291);
 }
 
 UTEST_TC_EXPORT(testcase, "packages.system.flashdb.tsdb", utest_tc_init, utest_tc_cleanup, 180);
