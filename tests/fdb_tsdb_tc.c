@@ -80,6 +80,7 @@ static struct tkit_storage issue_249_storage;
 static struct tkit_storage issue_457_storage;
 static struct tkit_storage issue_291_storage;
 static struct tkit_storage issue_448_storage;
+static struct tkit_storage issue_389_storage;
 static int cur_times = 0;
 static struct test_tls_sector test_secs_info[10];
 static fdb_time_t test_db_start_time = 0x7FFFFFFF, test_db_end_time = 0;
@@ -799,6 +800,154 @@ static void test_fdb_github_issue_448(void)
     uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
 }
 
+/**
+ * issue #389: in a reverse by-time query (from > to) where from is above the
+ * sector end_time, the binary search must start at the last index. When the
+ * sector is exactly full, the old code read end_idx + LOG_IDX_DATA_SIZE, which
+ * is the first byte of the last payload: it decoded the payload as an index
+ * and either delivered a phantom record (time 0, USER_STATUS2) or stopped the
+ * whole window early.
+ */
+#define TEST_TS389_DIR          "fdb_ts389"
+#define TEST_TS389_NAME         "fdb_ts389"
+#define TEST_TS389_BLOB_SIZE    32
+#define TEST_TS389_MAX_LEN      256
+#define TEST_TS389_MAX_RECORDS  256
+#define TEST_TS389_TIME_STEP    TEST_TIME_STEP
+
+struct issue_389_iter_result {
+    fdb_time_t times[TEST_TS389_MAX_RECORDS];
+    size_t count;
+    size_t non_write;
+};
+
+static struct fdb_tsdb issue_389_tsdb;
+
+static fdb_time_t issue_389_get_time(void)
+{
+    static fdb_time_t time = 0;
+
+    time += TEST_TS389_TIME_STEP;
+    return time;
+}
+
+static bool issue_389_iter_cb(fdb_tsl_t tsl, void *arg)
+{
+    struct issue_389_iter_result *res = arg;
+
+    if (res->count < TEST_TS389_MAX_RECORDS) {
+        res->times[res->count] = tsl->time;
+    }
+    if (tsl->status != FDB_TSL_WRITE) {
+        res->non_write++;
+    }
+    res->count++;
+
+    return false;
+}
+
+static void issue_389_append(uint8_t *payload, size_t size, size_t *records,
+        fdb_time_t *first_time, fdb_time_t *last_time)
+{
+    struct fdb_blob blob;
+
+    uassert_true(fdb_tsl_append(&issue_389_tsdb,
+            fdb_blob_make(&blob, payload, size)) == FDB_NO_ERR);
+    if (*records == 0) {
+        *first_time = issue_389_tsdb.last_time;
+    }
+    *last_time = issue_389_tsdb.last_time;
+    (*records)++;
+}
+
+static void test_fdb_github_issue_389(void)
+{
+    uint32_t sec_size = TEST_SECTOR_SIZE, db_size = TEST_SECTOR_SIZE * 2;
+    uint32_t capacity, unit, idx_size, aligned_blob, remain;
+    uint32_t full_blobs, count_tail, last_size = 0;
+    size_t records = 0, i, w;
+    uint8_t payload[TEST_TS389_MAX_LEN];
+    fdb_time_t first_time = 0, last_time = 0;
+    struct issue_389_iter_result res, fwd;
+
+    memset(payload, 0x00, sizeof(payload));
+    memset(&issue_389_tsdb, 0, sizeof(struct fdb_tsdb));
+    tkit_storage_init(&issue_389_storage, TEST_TS389_DIR, sec_size, db_size);
+    uassert_true(tkit_storage_format(&issue_389_storage));
+    tkit_storage_apply(&issue_389_storage, (fdb_db_t)&issue_389_tsdb);
+    uassert_true(fdb_tsdb_init(&issue_389_tsdb, TEST_TS389_NAME, TEST_TS389_DIR,
+            issue_389_get_time, TEST_TS389_MAX_LEN, NULL) == FDB_NO_ERR);
+    fdb_tsl_clean(&issue_389_tsdb);
+
+    /* One append measures the sector capacity and the record cost without
+     * depending on the private log_idx_data layout or the write granularity. */
+    capacity = (uint32_t)issue_389_tsdb.cur_sec.remain;
+    aligned_blob = FDB_WG_ALIGN(TEST_TS389_BLOB_SIZE);
+    issue_389_append(payload, TEST_TS389_BLOB_SIZE, &records, &first_time, &last_time);
+    uassert_true(capacity > issue_389_tsdb.cur_sec.remain);
+    unit = capacity - (uint32_t)issue_389_tsdb.cur_sec.remain;
+    uassert_true(unit > aligned_blob);
+    idx_size = unit - aligned_blob;
+
+    remain = (uint32_t)issue_389_tsdb.cur_sec.remain;
+    full_blobs = remain / unit;
+    last_size = remain % unit;
+    if (last_size == 0) {
+        count_tail = full_blobs;
+        last_size = 0;
+    } else if (last_size > idx_size) {
+        count_tail = full_blobs;
+        last_size -= idx_size;
+    } else {
+        uassert_true(full_blobs > 0);
+        count_tail = full_blobs - 1;
+        last_size = aligned_blob + last_size;
+    }
+
+    for (i = 0; i < count_tail; i++) {
+        issue_389_append(payload, TEST_TS389_BLOB_SIZE, &records, &first_time, &last_time);
+    }
+    if (last_size > 0) {
+        uassert_true(last_size <= TEST_TS389_MAX_LEN);
+        issue_389_append(payload, last_size, &records, &first_time, &last_time);
+    }
+
+    /* the first sector is exactly full: end_idx + LOG_IDX_DATA_SIZE points at
+     * the last payload (all zero) and the next sector is still EMPTY */
+    uassert_true(records > 0 && records <= TEST_TS389_MAX_RECORDS);
+    uassert_true(issue_389_tsdb.cur_sec.remain == 0);
+    uassert_true(issue_389_tsdb.cur_sec.status == FDB_SECTOR_STORE_USING);
+
+    /* reverse windows entirely above the records: from > sector end_time,
+     * plus the full reverse where the phantom index showed up as time 0 */
+    {
+        const fdb_time_t from[] = { last_time + 1, last_time + 100, INT32_MAX };
+        const fdb_time_t to[] = { first_time - 1, first_time - 1, 0 };
+
+        for (w = 0; w < sizeof(from) / sizeof(from[0]); w++) {
+            memset(&res, 0, sizeof(res));
+            fdb_tsl_iter_by_time(&issue_389_tsdb, from[w], to[w], issue_389_iter_cb, &res);
+            uassert_true(res.count == records);
+            uassert_true(res.non_write == 0);
+            for (i = 0; i < records; i++) {
+                uassert_true(res.times[i] == last_time - (fdb_time_t)(i * TEST_TS389_TIME_STEP));
+            }
+        }
+    }
+    uassert_true(fdb_tsl_query_count(&issue_389_tsdb, INT32_MAX, 0, FDB_TSL_WRITE) == records);
+
+    /* forward iteration is unaffected */
+    memset(&fwd, 0, sizeof(fwd));
+    fdb_tsl_iter_by_time(&issue_389_tsdb, 0, INT32_MAX, issue_389_iter_cb, &fwd);
+    uassert_true(fwd.count == records);
+    uassert_true(fwd.non_write == 0);
+    for (i = 0; i < records; i++) {
+        uassert_true(fwd.times[i] == first_time + (fdb_time_t)(i * TEST_TS389_TIME_STEP));
+    }
+
+    uassert_true(fdb_tsdb_deinit(&issue_389_tsdb) == FDB_NO_ERR);
+}
+
 static void testcase(void)
 {
     UTEST_UNIT_RUN(test_fdb_tsdb_init_ex);
@@ -816,6 +965,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_457);
     UTEST_UNIT_RUN(test_fdb_github_issue_291);
     UTEST_UNIT_RUN(test_fdb_github_issue_448);
+    UTEST_UNIT_RUN(test_fdb_github_issue_389);
 }
 
 UTEST_TC_EXPORT(testcase, "packages.system.flashdb.tsdb", utest_tc_init, utest_tc_cleanup, 180);
