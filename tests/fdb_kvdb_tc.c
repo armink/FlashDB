@@ -1549,6 +1549,122 @@ static void test_fdb_recovery_keeps_committed_replacement(void)
     recovery_scan_case(false, true, false);
 }
 
+/* After a reboot, the end of the used area of a sector is searched as the byte after the last one
+ * that is not 0xFF. The next two cases have it inside a KV, where no other KV may go. */
+static void free_addr_reboot(void)
+{
+    test_fdb_kvdb_deinit();
+    test_fdb_kvdb_init();
+}
+
+static void free_addr_check(const char *key, const uint8_t *value, size_t len)
+{
+    static uint8_t read_value[TEST_KV_VALUE_LEN];
+    struct fdb_blob blob;
+
+    uassert_int_equal(fdb_kv_get_blob(&test_kvdb, key,
+            fdb_blob_make(&blob, read_value, sizeof(read_value))), len);
+    uassert_int_equal(blob.saved.len, len);
+    uassert_buf_equal(read_value, value, len);
+}
+
+/* Power went when only the status of the first KV in a sector was written: neither the old value
+ * that the recovery moves to this sector, nor the next KVs, may go into its header. */
+static void test_fdb_github_issue_441(void)
+{
+    const char *keys[] = {"moved", "next0", "next1"};
+    uint8_t value[_TKV_W + 1], table[FDB_STORE_STATUS_TABLE_SIZE];
+    struct fdb_blob blob;
+    struct fdb_kv kv;
+    uint32_t old_sector, new_sector;
+    size_t i, k;
+
+    memset(value, 0x5A, sizeof(value));
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+    uassert_int_equal(fdb_kv_set_blob(&test_kvdb, keys[0],
+            fdb_blob_make(&blob, value, sizeof(value))), FDB_NO_ERR);
+    uassert_not_null(fdb_kv_get_obj(&test_kvdb, keys[0], &kv));
+
+    /* the sector of the old value is full, and the new value has just begun in the next one */
+    old_sector = FDB_ALIGN_DOWN(kv.addr.start, TEST_KVDB_SECTOR_SIZE);
+    new_sector = (old_sector + TEST_KVDB_SECTOR_SIZE) % test_kvdb.parent.max_size;
+    uassert_int_equal(_fdb_write_status((fdb_db_t)&test_kvdb, old_sector, table,
+            FDB_SECTOR_STORE_STATUS_NUM, FDB_SECTOR_STORE_FULL, true), FDB_NO_ERR);
+    recovery_set_status(kv.addr.start, FDB_KV_PRE_DELETE);
+    uassert_int_equal(_fdb_write_status((fdb_db_t)&test_kvdb, new_sector, table,
+            FDB_SECTOR_STORE_STATUS_NUM, FDB_SECTOR_STORE_USING, true), FDB_NO_ERR);
+    recovery_set_status(new_sector + _TKV_SEC_HDR_SZ, FDB_KV_PRE_WRITE);
+
+    free_addr_reboot();
+    free_addr_check(keys[0], value, sizeof(value));
+    for (i = 1; i < FDB_ARRAY_SIZE(keys); i++)
+    {
+        uassert_int_equal(fdb_kv_set_blob(&test_kvdb, keys[i],
+                fdb_blob_make(&blob, value, sizeof(value))), FDB_NO_ERR);
+        free_addr_reboot();
+        for (k = 0; k <= i; k++)
+        {
+            free_addr_check(keys[k], value, sizeof(value));
+        }
+    }
+}
+
+/* A value may end with bytes that look erased, for example the integer -1. */
+static void test_fdb_github_issue_458(void)
+{
+    static uint8_t value[TEST_KV_VALUE_LEN];
+    const size_t lens[] = {1, _TKV_W, _TKV_W + 1, 2 * _TKV_W + 1};
+    const char *keys[] = {"ff_tail0", "ff_tail1", "ff_tail2"};
+    const uint8_t next_value[] = {0x12, 0x34};
+    uint8_t versions[FDB_ARRAY_SIZE(keys)] = {0};
+    struct fdb_blob blob;
+    uint32_t oldest;
+    size_t i, k;
+    bool gc_ran = false;
+
+    /* the first KV after a reboot, behind values shorter and longer than the write granularity */
+    memset(value, 0xFF, sizeof(value));
+    for (i = 0; i < FDB_ARRAY_SIZE(lens); i++)
+    {
+        uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+        uassert_int_equal(fdb_kv_set_blob(&test_kvdb, "ff_tail",
+                fdb_blob_make(&blob, value, lens[i])), FDB_NO_ERR);
+        free_addr_reboot();
+        uassert_int_equal(fdb_kv_set_blob(&test_kvdb, "next",
+                fdb_blob_make(&blob, next_value, sizeof(next_value))), FDB_NO_ERR);
+        free_addr_check("ff_tail", value, lens[i]);
+        free_addr_check("next", next_value, sizeof(next_value));
+        free_addr_reboot();
+        free_addr_check("ff_tail", value, lens[i]);
+        free_addr_check("next", next_value, sizeof(next_value));
+    }
+
+    /* a reboot before every write, through full sectors and until GC has moved such values */
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+    oldest = test_kvdb.parent.oldest_addr;
+    for (i = 0; i < 2 * test_kvdb.parent.max_size / sizeof(value); i++)
+    {
+        free_addr_reboot();
+        value[0] = versions[i % FDB_ARRAY_SIZE(keys)] = (uint8_t)(i + 1);
+        uassert_int_equal(fdb_kv_set_blob(&test_kvdb, keys[i % FDB_ARRAY_SIZE(keys)],
+                fdb_blob_make(&blob, value, sizeof(value))), FDB_NO_ERR);
+        for (k = 0; k < FDB_ARRAY_SIZE(keys); k++)
+        {
+            if (versions[k])
+            {
+                value[0] = versions[k];
+                free_addr_check(keys[k], value, sizeof(value));
+            }
+        }
+        if (test_kvdb.parent.oldest_addr != oldest)
+        {
+            gc_ran = true;
+        }
+    }
+    uassert_true(gc_ran);
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+}
+
 static rt_err_t utest_tc_init(void)
 {
     dir_delete(TEST_TS_PART_NAME);
@@ -1583,6 +1699,8 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_recovery_after_pre_write);
     UTEST_UNIT_RUN(test_fdb_recovery_after_torn_value);
     UTEST_UNIT_RUN(test_fdb_recovery_keeps_committed_replacement);
+    UTEST_UNIT_RUN(test_fdb_github_issue_441);
+    UTEST_UNIT_RUN(test_fdb_github_issue_458);
 #ifdef FDB_KV_USING_CACHE
     UTEST_UNIT_RUN(test_fdb_github_issue_59_max_key);
     UTEST_UNIT_RUN(test_fdb_github_issue_59_cached_name_read_error);

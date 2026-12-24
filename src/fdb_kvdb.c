@@ -448,7 +448,7 @@ static fdb_err_t read_sector_info(fdb_kvdb_t db, uint32_t addr, kv_sec_info_t se
 
 #ifdef FDB_KV_USING_CACHE
     kv_sec_info_t sector_cache = get_sector_from_cache(db, addr);
-    if (sector_cache && ((!traversal) || (traversal && sector_cache->empty_kv != FAILED_ADDR))) {
+    if (sector_cache && ((!traversal) || (sector_cache->empty_kv != FAILED_ADDR && sector_cache->remain > 0))) {
         memcpy(sector, sector_cache, sizeof(struct kvdb_sec_info));
 #if FDB_USING_READ_CACHE
         /* the scan which follows reads this sector, let it be served from RAM */
@@ -541,7 +541,10 @@ static fdb_err_t read_sector_info(fdb_kvdb_t db, uint32_t addr, kv_sec_info_t se
 #endif
                 sector->empty_kv = _fdb_continue_ff_addr((fdb_db_t)db,
                         sector->addr + SECTOR_HDR_DATA_SIZE, sector->addr + db_sec_size(db));
-                sector->remain = db_sec_size(db) - (sector->empty_kv - sector->addr);
+                /* This is where a search may stop, not where the next KV may go: a value that
+                 * ends with 0xFF reaches further. Only a traversal finds its end, so the remain
+                 * size stays 0 until then. */
+                sector->remain = 0;
             } else {
                 sector->empty_kv = FAILED_ADDR;
                 sector->remain = 0;
