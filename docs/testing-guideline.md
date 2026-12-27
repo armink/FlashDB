@@ -152,6 +152,49 @@ Bug reports carry coordinates; regression runs only that cell.
 The boundary of each suite is declared in its own file header: read it before
 adding a case, so a failure lands in the suite that owns the layer.
 
+### 3.5 Revert gate
+
+A case that has never been seen to fail proves nothing, so every fix is paired
+with a gate that reverts it and requires the case to go red. The gates are
+declared in `.github/revert-gates.txt`, one line per fix:
+
+```
+<name>|<commit subject>|<testcase>|<unit>
+```
+
+The script does the rest: `.github/scripts/revert_gate.py` reverts the commit,
+builds, runs the suite under QEMU and judges the log. It is run by hand, not in
+CI: one gate costs a build plus a full utest run, so the list stays short and is
+run when a fix or its case is touched.
+
+```
+python3 .github/scripts/revert_gate.py --only max-name-length \
+    --bsp ../AutoTestBsp --runner ../UtestRunner
+```
+
+Three verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| `HOLD` | the case failed, or the target went down inside it: the defect is caught |
+| `MISS` | the case still passes, or it does not even run: it does not guard the defect |
+| `ERROR` | the commit is not in history, the reverted tree does not build, or the run produced no log |
+
+Three details decide whether the gate is honest:
+
+- the judge cuts the log at every result line, because one boot runs the same
+  case twice (`utest_run` matches both `x` and `x.y`); otherwise an assertion
+  from one run could be paired with a result from the other;
+- "started and never reported a result" counts as a hold only when the target
+  printed something after the start, so a harness hiccup is not mistaken for a
+  caught defect;
+- a missing key must stay a failed assertion. utest keeps running after an
+  assertion fails, so `uassert_str_equal(fdb_kv_get(...), ...)` calls `strcmp()`
+  on a NULL and turns the failure into a data abort, losing every later case.
+
+Declare a gate in the same PR as its fix, never before: the commit subject has
+to exist before the gate can resolve it.
+
 ## 4. Three templates
 
 ### 4.1 Invariant table
@@ -171,7 +214,7 @@ adding a case, so a failure lands in the suite that owns the layer.
 | Means | Scope | Threshold | Current |
 |---|---|---|---|
 | mutation score | recovery/GC functions | ≥ 90% | |
-| revert gate | every verified fix | must be red | |
+| revert gate | every verified fix | must be red | `.github/revert-gates.txt`, see 3.5 |
 | coverage | host-side gcov | reference only | |
 
 ## 5. Commitment statement template

@@ -1,0 +1,25 @@
+# Revert gates: every guarantee case must fail without the fix it guards.
+#
+# A gate reverts one fix commit onto the current tree, runs the utest suite and
+# requires the named case to FAIL. A case that still passes after its fix was
+# reverted does not test anything, and the gate says so instead of trusting it.
+#
+# Format, one gate per line, '#' starts a comment:
+#
+#   <name>|<commit subject>|<testcase>|<unit>
+#
+#   name      label used in the report
+#   subject   exact commit subject of the fix being guarded, reverted with
+#             `git revert --no-commit`; it must already be in the history of the
+#             branch under test, so a gate is declared together with (or after)
+#             its fix commit
+#   testcase  UTEST_TC_EXPORT name, e.g. packages.system.flashdb.kvdb.guarantee
+#   unit      test_xxx function that must report a failed assertion; utest
+#             truncates the log line at about 80 columns, so keep it short
+#
+# The gate runs at FDB_WRITE_GRAN=1: one granularity is enough to prove a case
+# falsifies its defect, the six granularity matrix is the job of the test suite.
+
+max-name-length|fix(kvdb): keep a full length key readable after a reboot|packages.system.flashdb.kvdb.guarantee|test_gua_max_name
+recovery-retry|fix(kvdb): bound the recovery retry of a damaged database|packages.system.flashdb.kvdb.guarantee|test_gua_recovery
+init-failure-fd|fix(fdb): close the file handles of an init that failed|packages.system.flashdb.tsdb.guarantee|test_gua_tsl_init_fail

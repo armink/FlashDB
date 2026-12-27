@@ -67,6 +67,10 @@ So:
 8. New files keep the Apache-2.0 license header (copy an existing source file).
 9. Comment only where "why" needs explaining; do not restate the code. Source comments and
    commit messages are in English.
+10. **A fix is not done until its case has been seen to fail.** Declare it in
+    `.github/revert-gates.txt` in the same PR as the fix and run
+    `.github/scripts/revert_gate.py --only <name>` locally (`docs/testing-guideline.md`
+    3.5): the script reverts the commit and requires the case to go red.
 
 ## Definition of done
 
@@ -81,6 +85,9 @@ So:
 5. Before committing, make sure no case was left unregistered (missing `UTEST_UNIT_RUN`).
 6. Follow `docs/testing-guideline.md`: every guarantee needs an invariant or an oracle, and
    a failing case must report a coordinate, not a story.
+7. The case was run against the tree without its fix and went red
+   (`.github/scripts/revert_gate.py --only <name>`, run locally), so it is declared in
+   `.github/revert-gates.txt`.
 
 ## Code style
 
