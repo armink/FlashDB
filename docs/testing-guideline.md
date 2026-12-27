@@ -206,8 +206,42 @@ to exist before the gate can resolve it.
 
 ### 4.2 Coverage matrix
 
+Declare what was enumerated before claiming what is covered:
+
 | Dimension | Values | Reachable | Covered | Reason if not |
 |---|---|---|---|---|
+| write granularity | 1/8/32/64/128/256 | | | |
+| layout class | `exp_cover_expected[]` | | | |
+
+The layout class row is enforced by the explorers, not by prose. Both
+`fdb_kvdb_explore_tc.c` and `fdb_tsdb_explore_tc.c` hash every class the search
+reaches (`exp_state_hash()`, FNV-1a over the class fields) and compare the sorted
+set with `exp_cover_expected[]`, chosen by `FDB_WRITE_GRAN`. The constants are
+the matrix:
+
+| `FDB_WRITE_GRAN` | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| KVDB classes reached | 31 | 31 | 38 | 53 | 42 | 69 |
+| TSDB classes reached | 64 | 64 | 64 | 64 | 64 | 64 |
+
+Both directions fail the case:
+
+| Observation | Verdict |
+|---|---|
+| a class is reached that is not in the set | the matrix is stale: classify it, add it and its invariant, then refresh the constant |
+| a class in the set is no longer reached | coverage regression: the search or the library stopped producing a layout it used to |
+
+So a change that makes a new layout reachable cannot land without a reviewer
+seeing the new class. The constant describes the *budgeted* prefix of the search
+(`states_full=1` in the report says the budget cut it), therefore it is
+regenerated whenever `EXP_MAX_STATES`, `EXP_MAX_DEPTH`, the action set or the
+definition of a class changes: run the case and paste the `exp: cover` line it
+prints, in the same commit, and say why in the commit body.
+
+The write granularity row is covered the same way. CI runs the six
+`FDB_WRITE_GRAN` values and one extra leg with `FDB_USING_READ_CACHE=1` (on top
+of `FDB_WRITE_GRAN=1`), because the read cache is off by default and
+`src/fdb_read_cache.c` is compiled away without it.
 
 ### 4.3 Falsification strength
 
@@ -215,6 +249,7 @@ to exist before the gate can resolve it.
 |---|---|---|---|
 | mutation score | recovery/GC functions | ≥ 90% | |
 | revert gate | every verified fix | must be red | `.github/revert-gates.txt`, see 3.5 |
+| coverage matrix | reachable layout classes | new or lost class must be red | `exp_cover_expected[]`, see 4.2 |
 | coverage | host-side gcov | reference only | |
 
 ## 5. Commitment statement template

@@ -195,8 +195,39 @@ python3 .github/scripts/revert_gate.py --only max-name-length \
 
 ### 4.2 覆盖矩阵
 
+先声明枚举了什么，再声明覆盖了什么：
+
 | 维度 | 取值 | 可达 | 已覆盖 | 未覆盖原因 |
 |---|---|---|---|---|
+| 写粒度 | 1/8/32/64/128/256 | | | |
+| 布局类 | `exp_cover_expected[]` | | | |
+
+布局类这一行由探索器强制，而不是靠文档承诺。`fdb_kvdb_explore_tc.c` 与
+`fdb_tsdb_explore_tc.c` 会哈希搜索到达的每个类（`exp_state_hash()`，对类的字段做
+FNV-1a），并把排序后的集合与按 `FDB_WRITE_GRAN` 选择的 `exp_cover_expected[]`
+比较。这些常量就是矩阵本身：
+
+| `FDB_WRITE_GRAN` | 1 | 8 | 32 | 64 | 128 | 256 |
+|---|---|---|---|---|---|---|
+| KVDB 可达类数 | 31 | 31 | 38 | 53 | 42 | 69 |
+| TSDB 可达类数 | 64 | 64 | 64 | 64 | 64 | 64 |
+
+两个方向都会让用例变红：
+
+| 观察 | 结论 |
+|---|---|
+| 到达了集合里没有的类 | 矩阵过期：给它分类、补上不变量、更新常量 |
+| 集合里的类不再被到达 | 覆盖回退：搜索或库不再产生原本能到达的布局 |
+
+因此让新布局变为可达的改动无法悄悄合入，评审必然会看到这个新类。常量描述的是
+搜索的**预算内前缀**（报告里 `states_full=1` 说明被预算截断），所以只要
+`EXP_MAX_STATES`、`EXP_MAX_DEPTH`、动作集合或类的定义发生变化，就要重新生成：
+跑一次用例，把打印出的 `exp: cover` 行贴回常量，和引起变化的那笔改动同一个提交，
+并在提交说明里写清原因。
+
+写粒度这一行同理。CI 跑六档 `FDB_WRITE_GRAN`，另外加一条 `FDB_USING_READ_CACHE=1`
+（叠加在 `FDB_WRITE_GRAN=1` 上）的腿：读缓存默认关闭，不开它
+`src/fdb_read_cache.c` 会被整份编译掉，等于没覆盖。
 
 ### 4.3 证伪强度表
 
@@ -204,6 +235,7 @@ python3 .github/scripts/revert_gate.py --only max-name-length \
 |---|---|---|---|
 | mutation score | 恢复/GC 相关函数 | ≥ 90% | |
 | 回退门禁 | 每个已验证修复 | 必须红 | `.github/revert-gates.txt`，见 3.5 |
+| 覆盖矩阵 | 可达布局类 | 新增或丢失必须红 | `exp_cover_expected[]`，见 4.2 |
 | 覆盖率 | PC 侧 gcov | 仅参考 | |
 
 ## 5. 承诺声明模板

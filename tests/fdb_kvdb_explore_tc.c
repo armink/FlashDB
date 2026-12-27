@@ -37,6 +37,13 @@
  * turn it into a no-op. The printed layout table is a prefix of the reachable
  * set; states_full=1 and depth_cut in the report say where it was cut, and the
  * budget is raised whenever a granularity fills it.
+ *
+ * Coverage matrix: the classes the search reaches are compared with a constant
+ * set per write granularity (docs/testing-guideline.md 4.2). Reaching a class
+ * nobody classified, or losing one that used to be reached, fails the case
+ * instead of passing quietly. The set is that budgeted prefix, so it is
+ * regenerated from the printed "exp: cover" line whenever the budget, the
+ * action set or the state definition changes.
  */
 
 #include "utest.h"
@@ -305,6 +312,199 @@ static bool exp_state_equal(const struct exp_state *a, const struct exp_state *b
     return memcmp(a, b, sizeof(*a)) == 0;
 }
 
+/*
+ * A stable id for a layout class: the state is hashed by content (FNV-1a 32
+ * bit) rather than by its position in the search, so inserting a class does not
+ * shift the ids of all the others.
+ */
+static uint32_t exp_state_hash(const struct exp_state *st)
+{
+    const uint8_t *p = (const uint8_t *)st;
+    uint32_t h = 2166136261u;
+    size_t i;
+
+    for (i = 0; i < sizeof(*st); i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+/*
+ * The coverage matrix (docs/testing-guideline.md 4.2): the layout classes the
+ * search reaches at each write granularity, sorted by hash. A class that is
+ * reached and absent here is a new reachable layout - the matrix is updated and
+ * the class is added to the invariant. A class listed here that is no longer
+ * reached is a coverage regression and turns the case red.
+ *
+ * The set is the budgeted prefix of the search, so it is regenerated whenever
+ * the budget, the action set or the state definition changes: run the case and
+ * paste the "exp: cover" line it prints.
+ */
+#if FDB_WRITE_GRAN == 1
+/* n=31 */
+static const uint32_t exp_cover_expected[] = {
+    0x03B1AE7C, 0x04A27AAF, 0x1B0C850A, 0x1BAD15C9, 0x34C38EE2, 0x48BB18A2,
+    0x4F5AF75A, 0x5ED7F340, 0x65D284D5, 0x71C7AB7C, 0x8180A7C6, 0x876847E7,
+    0x96DEAEA7, 0x97F5B236, 0x9D9E803F, 0x9DC73D85, 0xA2DF78DC, 0xA37073C5,
+    0xA54B8C85, 0xA87E02CA, 0xAA8CA9EC, 0xAAEA1673, 0xB89E015E, 0xBCAC73BA,
+    0xC613BF8C, 0xCB741255, 0xCEFCF6FC, 0xDF67343D, 0xE03F7561, 0xEB034B5D,
+    0xECED066C
+};
+#elif FDB_WRITE_GRAN == 8
+/* n=31 */
+static const uint32_t exp_cover_expected[] = {
+    0x03B1AE7C, 0x04A27AAF, 0x1B0C850A, 0x1BAD15C9, 0x34C38EE2, 0x48BB18A2,
+    0x4F5AF75A, 0x5ED7F340, 0x65D284D5, 0x71C7AB7C, 0x8180A7C6, 0x876847E7,
+    0x96DEAEA7, 0x97F5B236, 0x9D9E803F, 0x9DC73D85, 0xA2DF78DC, 0xA37073C5,
+    0xA54B8C85, 0xA87E02CA, 0xAA8CA9EC, 0xAAEA1673, 0xB89E015E, 0xBCAC73BA,
+    0xC613BF8C, 0xCB741255, 0xCEFCF6FC, 0xDF67343D, 0xE03F7561, 0xEB034B5D,
+    0xECED066C
+};
+#elif FDB_WRITE_GRAN == 32
+/* n=38 */
+static const uint32_t exp_cover_expected[] = {
+    0x03B1AE7C, 0x04A27AAF, 0x1B0C850A, 0x1BAD15C9, 0x20EAC807, 0x2F363860,
+    0x34C38EE2, 0x48BB18A2, 0x4F5AF75A, 0x4F7A4D6D, 0x5ED7F340, 0x65D284D5,
+    0x71C7AB7C, 0x8180A7C6, 0x86972B84, 0x876847E7, 0x96DEAEA7, 0x97F5B236,
+    0x9D9E803F, 0x9DC73D85, 0xA2DF78DC, 0xA37073C5, 0xA544D8E5, 0xA54B8C85,
+    0xA87E02CA, 0xAA8CA9EC, 0xAAEA1673, 0xB89E015E, 0xBCAC73BA, 0xBE24EBA6,
+    0xBF81B42F, 0xC613BF8C, 0xCB741255, 0xCEFCF6FC, 0xDF67343D, 0xE03F7561,
+    0xEB034B5D, 0xECED066C
+};
+#elif FDB_WRITE_GRAN == 64
+/* n=53 */
+static const uint32_t exp_cover_expected[] = {
+    0x03B1AE7C, 0x04A27AAF, 0x1B0C850A, 0x1BAD15C9, 0x20EAC807, 0x264087FF,
+    0x2F363860, 0x34C38EE2, 0x3613F4D9, 0x3DD00746, 0x48BB18A2, 0x4D9AFE74,
+    0x4F5AF75A, 0x4F7A4D6D, 0x5ED7F340, 0x61D7F7F9, 0x65D284D5, 0x71C7AB7C,
+    0x73EEF054, 0x7B6DF636, 0x8180A7C6, 0x86972B84, 0x876847E7, 0x96DEAEA7,
+    0x96E38AB4, 0x97F5B236, 0x9B1717CA, 0x9D9E803F, 0x9DC73D85, 0xA2DF78DC,
+    0xA37073C5, 0xA544D8E5, 0xA54B8C85, 0xA83CDEA2, 0xA87E02CA, 0xAA8CA9EC,
+    0xAAEA1673, 0xB89E015E, 0xBCAC73BA, 0xBE24EBA6, 0xBF81B42F, 0xC613BF8C,
+    0xC952C0E8, 0xCB741255, 0xCEAD3C3A, 0xCEFCF6FC, 0xD0E838D4, 0xDD3F70A8,
+    0xDF67343D, 0xE03F7561, 0xEB034B5D, 0xECED066C, 0xF6E6018C
+};
+#elif FDB_WRITE_GRAN == 128
+/* n=42 */
+static const uint32_t exp_cover_expected[] = {
+    0x08CA406F, 0x1B6B339C, 0x1D118EE7, 0x1D24B38A, 0x27D3C69F, 0x2B9A966D,
+    0x3730CB18, 0x385C1733, 0x3AFEE253, 0x3E1FBBA7, 0x3EDAC469, 0x4A4B3D36,
+    0x4D9AFE74, 0x4EC2723D, 0x51E0B522, 0x5CB083FF, 0x65273B4A, 0x6F55751E,
+    0x6FFCA581, 0x7AA1CE75, 0x8C60612D, 0x8E8E7AB4, 0x90A80337, 0x92C6338C,
+    0x942DA4C4, 0x96E38AB4, 0x986B3393, 0x9946586B, 0x9C12276E, 0x9E9E6847,
+    0xA09B777D, 0xB0197770, 0xB2CC1F81, 0xBF81B42F, 0xCCF87479, 0xD1CB93B4,
+    0xDC0CBA62, 0xDE7839C9, 0xDF67343D, 0xE791751C, 0xEBEA5241, 0xF4E76CA2
+};
+#elif FDB_WRITE_GRAN == 256
+/* n=69 */
+static const uint32_t exp_cover_expected[] = {
+    0x024B7FEF, 0x02FD30FF, 0x0CEA0230, 0x0F7EF85F, 0x125DE31B, 0x1845833C,
+    0x19AF6E97, 0x19BE19B8, 0x1EDC7EF4, 0x242FFDF0, 0x251FD07F, 0x2DE39D36,
+    0x324B462B, 0x32CF7224, 0x33BCB431, 0x382CF3D0, 0x3E1FBBA7, 0x45F3E7BD,
+    0x487FDC75, 0x4D1CE74F, 0x51C14FEC, 0x5C0B66D5, 0x5CE709A0, 0x5D164141,
+    0x5F1CF97C, 0x627E76EE, 0x6871C24D, 0x6C31AF92, 0x6F55751E, 0x6FA9EC9A,
+    0x73C03962, 0x7AD1F9E4, 0x7AFD449D, 0x7ED0B7EB, 0x82C074F9, 0x8A372353,
+    0x8E11C12E, 0x8E4BFAB8, 0x8F372B32, 0x8F867DA4, 0x8FE8DC42, 0x94BE140E,
+    0x98215908, 0x9DEF851E, 0xA1AE7D84, 0xA28CED5C, 0xAAC0472F, 0xB15E2852,
+    0xBB4897C3, 0xC30244EC, 0xC4B3A410, 0xC52FBD8E, 0xCAACCA28, 0xCD246C94,
+    0xCD24B0FE, 0xCD752DFF, 0xCE205325, 0xDC1FCFEA, 0xDE7839C9, 0xDF67343D,
+    0xE5E45B38, 0xE70FC9C5, 0xEAAD4D18, 0xED323B1D, 0xEDF37C96, 0xF68B0C92,
+    0xF8395B03, 0xFD3962E2, 0xFD6EBF63
+};
+#else
+/* no matrix for this granularity: the case prints the set instead of checking it */
+#define EXP_COVER_UNSUPPORTED 1
+#endif
+
+/* exp_hit[] holds the reached classes in layout order, exp_cover[] sorted by hash */
+static uint32_t exp_hit[EXP_MAX_STATES];
+static uint32_t exp_cover[EXP_MAX_STATES];
+
+static void exp_cover_collect(void)
+{
+    uint32_t i, j;
+
+    for (i = 0; i < exp_node_num; i++) {
+        exp_hit[i] = exp_state_hash(&exp_queue[i].st);
+        exp_cover[i] = exp_hit[i];
+    }
+    for (i = 1; i < exp_node_num; i++) {
+        uint32_t v = exp_cover[i];
+
+        for (j = i; j > 0 && exp_cover[j - 1] > v; j--) {
+            exp_cover[j] = exp_cover[j - 1];
+        }
+        exp_cover[j] = v;
+    }
+}
+
+static void exp_cover_print(void)
+{
+    uint32_t i;
+
+    rt_kprintf("exp: cover GRAN=%d n=%" PRIu32 " { ", FDB_WRITE_GRAN, exp_node_num);
+    for (i = 0; i < exp_node_num; i++) {
+        rt_kprintf("%s0x%08" PRIX32, i ? ", " : "", exp_cover[i]);
+    }
+    rt_kprintf(" };\n");
+}
+
+#ifdef EXP_COVER_UNSUPPORTED
+
+static void exp_cover_check(void)
+{
+    rt_kprintf("exp: no cover matrix for FDB_WRITE_GRAN=%d, take the set above\n",
+            FDB_WRITE_GRAN);
+}
+
+#else
+
+static bool exp_cover_has(const uint32_t *set, uint32_t n, uint32_t v)
+{
+    uint32_t i;
+
+    for (i = 0; i < n; i++) {
+        if (set[i] == v) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * Compare the reached classes with the matrix. Both directions fail: a class
+ * nobody listed has not been judged yet, a class that disappeared means the
+ * search stopped reaching something it used to.
+ */
+static void exp_cover_check(void)
+{
+    const uint32_t expected_n =
+            (uint32_t)(sizeof(exp_cover_expected) / sizeof(exp_cover_expected[0]));
+    uint32_t i, added = 0, missing = 0;
+
+    for (i = 0; i < exp_node_num; i++) {
+        if (!exp_cover_has(exp_cover_expected, expected_n, exp_hit[i])) {
+            added++;
+            rt_kprintf("exp: cover new class 0x%08" PRIX32 " at layout [%" PRIu32
+                    "] of the table above\n", exp_hit[i], i);
+        }
+    }
+    for (i = 0; i < expected_n; i++) {
+        if (!exp_cover_has(exp_hit, exp_node_num, exp_cover_expected[i])) {
+            missing++;
+            rt_kprintf("exp: cover lost class 0x%08" PRIX32 "\n", exp_cover_expected[i]);
+        }
+    }
+    rt_kprintf("exp: cover check n=%" PRIu32 " expected=%" PRIu32
+            " added=%" PRIu32 " missing=%" PRIu32 "\n",
+            exp_node_num, expected_n, added, missing);
+    uassert_true(added == 0);
+    uassert_true(missing == 0);
+}
+
+#endif
+
 /* a copy of @p key in @p img that carries @p status, with its absolute address */
 static bool exp_find_copy(const uint8_t *img, int key, size_t status,
         uint32_t *abs_out, uint32_t *len_out)
@@ -561,6 +761,9 @@ static void test_exp_reachable_layouts(void)
             exp_node_num, exp_checks, exp_kept, exp_danger);
     rt_kprintf("exp: depth_cut=%" PRIu32 " states_full=%d\n", exp_depth_cut, exp_truncated);
     exp_dump_layouts();
+    exp_cover_collect();
+    exp_cover_print();
+    exp_cover_check();
 
     /*
      * The budget must be large enough to reach what the case is about. The table
