@@ -1705,6 +1705,7 @@ static fdb_err_t _fdb_kv_load(fdb_kvdb_t db)
     struct fdb_kv kv;
     struct kvdb_sec_info sector;
     size_t check_failed_count = 0;
+    uint32_t recovery_pass = 0;
 
     db->in_recovery_check = true;
     /* check all sector header */
@@ -1726,8 +1727,13 @@ __retry:
     /* check all KV for recovery */
     kv_iterator(db, &kv, db, NULL, check_and_recovery_kv_cb);
     if (db->gc_request) {
-        gc_collect(db);
-        goto __retry;
+        if (recovery_pass++ < SECTOR_NUM) {
+            gc_collect(db);
+            goto __retry;
+        }
+        FDB_INFO("Error: The recovery still needs a GC after %" PRIu32
+                " passes. Stop the recovery.\n", (uint32_t)recovery_pass);
+        db->gc_request = false;
     }
 
     db->in_recovery_check = false;
