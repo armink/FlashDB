@@ -38,6 +38,12 @@ So:
 - `src/` implementation, `fdb_read_cache.c` is the optional read cache
 - `port/fal/` vendored third-party FAL, **read-only, do not modify**
 - `tests/` utest cases
+  - `fdb_kvdb_tc.c` / `fdb_tsdb_tc.c` the original scenario suites
+  - `fdb_kvdb_guarantee_tc.c` KVDB guarantees (invariants, damaged images, crash points)
+  - `fdb_tsdb_guarantee_tc.c` TSDB guarantees (reboot, rollover, interrupted append)
+  - `fdb_kvdb_explore_tc.c` breadth first exploration of the reachable layouts
+  - `fdb_tsdb_explore_tc.c` breadth first exploration of reachable TSDB layouts
+  - `fdb_test_kit.{h,c}` image parsing shared by the four guarantee/explore suites
 - `demos/` per-platform examples
 - `docs/` English and Chinese documentation, must be updated when an API changes
 

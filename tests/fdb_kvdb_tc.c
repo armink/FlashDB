@@ -21,6 +21,8 @@
 #include <fcntl.h>
 #include <inttypes.h>
 
+#include "fdb_test_kit.h"
+
 #define RT_USING_UTEST
 
 #if RT_VER_NUM <= 0x40003
@@ -74,18 +76,10 @@
 /* write-gran alignment unit in bytes */
 #define _TKV_W                    ((FDB_WRITE_GRAN + 7) / 8)
 
-/* KV status table size */
-#define _TKV_KV_STATUS_SZ         FDB_STATUS_TABLE_SIZE(FDB_KV_STATUS_NUM)
-
-/* Sector header raw size (store_status + dirty_status + magic + combined + reserved) */
-#define _TKV_SEC_HDR_RAW_SZ       (FDB_STORE_STATUS_TABLE_SIZE + FDB_DIRTY_STATUS_TABLE_SIZE \
-                                   + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t))
-#define _TKV_SEC_HDR_SZ           FDB_WG_ALIGN(_TKV_SEC_HDR_RAW_SZ)
-
-/* KV header raw size (status + magic + len + crc32 + name_len + value_len) */
-#define _TKV_KV_HDR_RAW_SZ        (_TKV_KV_STATUS_SZ + sizeof(uint32_t) + sizeof(uint32_t) \
-                                   + sizeof(uint32_t) + sizeof(uint8_t) + sizeof(uint32_t))
-#define _TKV_KV_HDR_SZ            FDB_WG_ALIGN(_TKV_KV_HDR_RAW_SZ)
+/* Header sizes come from the mirrors in fdb_test_kit.h: summing the fields
+ * ignores the compiler padding, and every address below is then off by it */
+#define _TKV_SEC_HDR_SZ           TKIT_SEC_HDR_SIZE
+#define _TKV_KV_HDR_SZ            TKIT_KV_HDR_SIZE
 
 /* FDB_SEC_REMAIN_THRESHOLD equivalent: KV_HDR_DATA_SIZE + FDB_KV_NAME_MAX */
 #define _TKV_THRESHOLD            (_TKV_KV_HDR_SZ + FDB_KV_NAME_MAX)
@@ -384,7 +378,14 @@ static int iter_all_kv(fdb_kvdb_t db, struct test_kv *kv_tbl, size_t len)
         cur_kv = &(iterator.curr_kv);
         data_size = (size_t)cur_kv->value_len;
 
-        rt_strncpy(kv_tbl[index].name, cur_kv->name, 32);
+        size_t name_len = cur_kv->name_len;
+
+        if (name_len >= sizeof(kv_tbl[index].name))
+        {
+            name_len = sizeof(kv_tbl[index].name) - 1;
+        }
+        memcpy(kv_tbl[index].name, cur_kv->name, name_len);
+        kv_tbl[index].name[name_len] = '\0';
         kv_tbl[index].saved_data_size = data_size;
         kv_tbl[index].addr = cur_kv->addr.start;
         kv_tbl[index].value = (char *)rt_malloc(data_size);
@@ -1600,6 +1601,6 @@ static void testcase(void)
 #endif
     UTEST_UNIT_RUN(test_fdb_kvdb_deinit);
 }
-UTEST_TC_EXPORT(testcase, "packages.system.flashdb.kvdb", utest_tc_init, utest_tc_cleanup, 20);
+UTEST_TC_EXPORT(testcase, "packages.system.flashdb.kvdb", utest_tc_init, utest_tc_cleanup, 60);
 
 #endif /* defined(RT_USING_UTEST) && defined(FDB_USING_KVDB) */

@@ -142,7 +142,7 @@ pairwise（任意 2 个参数的组合）在实证上能抓住大部分缺陷，
 | 修一个 bug | 先写能失败的用例，放在该缺陷所属层次的套件里 |
 | 说不清哪种布局会触发 | `fdb_kvdb_explore_tc.c`，它替你遍历可达布局 |
 | 改 KV 头/扇区头布局 | `fdb_test_kit` 的 `tkit_hdr_size_check()`，让用例失败而不是算错地址 |
-| 动 TSDB | `fdb_tsdb_tc.c`；暂无对应不变量套件 |
+| 动 TSDB | 保证用 `fdb_tsdb_guarantee_tc.c`，纯场景用 `fdb_tsdb_tc.c` |
 | 评审别人的改动 | 3.3 |
 
 每个套件的边界写在该文件头部的注释里：加用例前先读它，让失败落在"拥有这一层"的套件里。

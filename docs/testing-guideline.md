@@ -146,7 +146,7 @@ Bug reports carry coordinates; regression runs only that cell.
 | fixing a bug | the failing case first, in the suite that owns the layer the bug lives on |
 | unable to name the layout that triggers a defect | `fdb_kvdb_explore_tc.c`, which walks the reachable layouts for you |
 | changing a KV or sector header layout | `fdb_test_kit`'s `tkit_hdr_size_check()`, so the cases fail instead of computing wrong addresses |
-| touching TSDB | `fdb_tsdb_tc.c`; it has no invariant suite yet |
+| touching TSDB | `fdb_tsdb_guarantee_tc.c` for the guarantees, `fdb_tsdb_tc.c` for the plain scenarios |
 | reviewing someone else's work | 3.3 |
 
 The boundary of each suite is declared in its own file header: read it before
