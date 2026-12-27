@@ -24,7 +24,7 @@ extern "C" {
 #define FDB_SW_VERSION                 "2.2.99"
 #define FDB_SW_VERSION_NUM             0x20299
 
-/* the KV max name length must less then it */
+/* the KV max name length, a key of exactly FDB_KV_NAME_MAX bytes is allowed */
 #ifndef FDB_KV_NAME_MAX
 #define FDB_KV_NAME_MAX                64
 #endif
@@ -165,7 +165,7 @@ struct fdb_kv {
     uint32_t magic;                              /**< magic word(`K`, `V`, `4`, `0`) */
     uint32_t len;                                /**< node total length (header + name + value), must align by FDB_WRITE_GRAN */
     uint32_t value_len;                          /**< value length */
-    char name[FDB_KV_NAME_MAX];                  /**< name */
+    char name[FDB_KV_NAME_MAX];                  /**< name, not terminated when name_len == FDB_KV_NAME_MAX */
     struct {
         uint32_t start;                          /**< node start address */
         uint32_t value;                          /**< value start address */

@@ -424,15 +424,17 @@ static fdb_err_t read_kv(fdb_kvdb_t db, fdb_kv_t kv)
                 FDB_WG_ALIGN(kv_hdr.name_len)) != FDB_NO_ERR) {
             return FDB_READ_ERR;
         }
+        /* the alignment padding in flash is the erased byte: clear what follows
+         * the name so a short name is terminated, while a maximum-length name
+         * fills the array and has no terminator */
+        if (kv_hdr.name_len < sizeof(kv->name)) {
+            memset(kv->name + kv_hdr.name_len, 0, sizeof(kv->name) - kv_hdr.name_len);
+        }
         kv->crc_is_ok = true;
         /* the value is behind aligned name */
         kv->addr.value = kv_name_addr + FDB_WG_ALIGN(kv_hdr.name_len);
         kv->value_len = kv_hdr.value_len;
         kv->name_len = kv_hdr.name_len;
-        if (kv_hdr.name_len >= sizeof(kv->name) / sizeof(kv->name[0])) {
-            kv_hdr.name_len = sizeof(kv->name) / sizeof(kv->name[0]) - 1;
-        }
-        kv->name[kv_hdr.name_len] = '\0';
     }
 
     return result;
@@ -643,9 +645,9 @@ static bool find_kv(fdb_kvdb_t db, const char *key, fdb_kv_t kv)
     size_t key_len = strlen(key);
 
     if (get_kv_from_cache(db, key, key_len, &kv->addr.start)) {
-        /* get_kv_from_cache() already compared the raw name on the flash. read_kv()
-         * NUL-truncates kv->name for a maximum-length key, so it must not be
-         * compared again here, but the record itself is still validated. */
+        /* get_kv_from_cache() already compared the raw name on the flash. A
+         * maximum-length name has no terminator, so it must not be compared again
+         * here, but the record itself is still validated. */
         if (read_kv(db, kv) == FDB_NO_ERR && kv->crc_is_ok
                 && kv->status == FDB_KV_WRITE && kv->name_len == key_len) {
             return true;

@@ -726,6 +726,14 @@ static void test_gua_max_name_length(void)
     gua_reboot();
     gua_expect(key, "value");
 
+    /* a short name keeps its terminator: the alignment padding in flash is the
+     * erased byte and must not end up inside kv->name */
+    gua_set("short", "value");
+    uassert_not_null(fdb_kv_get_obj(&gua_kvdb, "short", &kv));
+    uassert_int_equal(kv.name_len, 5);
+    uassert_int_equal(kv.name[5], '\0');
+    uassert_str_equal(kv.name, "short");
+
     /* one byte more than the storage allows is rejected, not truncated */
     key[FDB_KV_NAME_MAX] = 'n';
     key[FDB_KV_NAME_MAX + 1] = '\0';
