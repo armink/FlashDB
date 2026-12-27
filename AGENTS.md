@@ -22,7 +22,9 @@ CI (`.github/workflows/main.yml`) does the following:
 3. cross-compiles with `scons --global-macros="FDB_WRITE_GRAN=<n>"`;
 4. runs `qemu_runner.py` under QEMU and reads `rtt_console.log` for the result.
 
-`FDB_WRITE_GRAN` takes `1, 8, 32, 64, 128, 256`; CI covers all of them.
+`FDB_WRITE_GRAN` takes `1, 8, 32, 64, 128, 256`; CI covers all of them. One extra leg
+builds the same way with `FDB_USING_READ_CACHE=1`: the read cache is off by default and
+`src/fdb_read_cache.c` is compiled away without it.
 
 So:
 

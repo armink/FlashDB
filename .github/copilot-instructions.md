@@ -133,7 +133,9 @@ How to judge:
 ## CI today
 
 `.github/workflows/main.yml` cross-compiles six `FDB_WRITE_GRAN` values
-(1/8/32/64/128/256) and runs the utest cases from `tests/` under QEMU. Therefore:
+(1/8/32/64/128/256) and runs the utest cases from `tests/` under QEMU. One extra leg adds
+`FDB_USING_READ_CACHE=1` on top of `FDB_WRITE_GRAN=1`: the read cache is off by default, so
+without that leg `src/fdb_read_cache.c` is compiled away and never run. Therefore:
 
 - validating a single granularity does not prove correctness; ask the author to confirm all six;
 - a KV/TSL node layout change must also state how old data migrates (version bump /
