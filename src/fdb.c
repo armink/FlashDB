@@ -108,6 +108,36 @@ fdb_err_t _fdb_init_ex(fdb_db_t db, const char *name, const char *path, fdb_db_t
     return FDB_NO_ERR;
 }
 
+/* the handles a file mode database opened while it was loading must not outlive
+ * an init that failed half way: the file stays locked against unlink() and the
+ * next run starts on stale data */
+static void _fdb_close_files(fdb_db_t db)
+{
+#ifdef FDB_USING_FILE_MODE
+    int i;
+
+    if (!db->file_mode) {
+        return;
+    }
+    for (i = 0; i < FDB_FILE_CACHE_TABLE_SIZE; i++) {
+#ifdef FDB_USING_FILE_POSIX_MODE
+        if (db->cur_file[i] > 0) {
+            close(db->cur_file[i]);
+        }
+        db->cur_file[i] = -1;
+#else
+        if (db->cur_file[i] != NULL) {
+            fclose(db->cur_file[i]);
+        }
+        db->cur_file[i] = 0;
+#endif /* FDB_USING_FILE_POSIX_MODE */
+        db->cur_file_sec[i] = FDB_FAILED_ADDR;
+    }
+#else
+    (void)db;
+#endif /* FDB_USING_FILE_MODE */
+}
+
 void _fdb_init_finish(fdb_db_t db, fdb_err_t result)
 {
     static bool log_is_show = false;
@@ -118,9 +148,12 @@ void _fdb_init_finish(fdb_db_t db, fdb_err_t result)
             FDB_INFO("You can get the latest version on https://github.com/armink/FlashDB .\n");
             log_is_show = true;
         }
-    } else if (!db->not_formatable) {
-        FDB_INFO("Error: %s (%s@%s) is initialize fail (%d).\n", db->type == FDB_DB_TYPE_KV ? "KVDB" : "TSDB",
-                db->name, _fdb_db_path(db), (int)result);
+    } else {
+        _fdb_close_files(db);
+        if (!db->not_formatable) {
+            FDB_INFO("Error: %s (%s@%s) is initialize fail (%d).\n", db->type == FDB_DB_TYPE_KV ? "KVDB" : "TSDB",
+                    db->name, _fdb_db_path(db), (int)result);
+        }
     }
 }
 
