@@ -896,6 +896,13 @@ static bool format_all_cb(tsdb_sec_info_t sector, void *arg1, void *arg2)
     (void)arg2;
     fdb_tsdb_t db = arg1;
 
+    /* A valid EMPTY sector needs no erase. Keep formatting everything while the
+     * database is not initialized yet: that is the init repair path, where the
+     * check has failed and the whole database must be reformatted. */
+    if (db_init_ok(db) && sector->check_ok && sector->status == FDB_SECTOR_STORE_EMPTY) {
+        return false;
+    }
+
     format_sector(db, sector->addr);
 
     return false;

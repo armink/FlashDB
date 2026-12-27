@@ -498,6 +498,136 @@ static void test_fdb_github_issue_249(void)
     uassert_true(fdb_tsl_query_count(&test_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == 3);
 }
 
+/*
+ * issue #457: fdb_tsl_clean() must not erase a sector that is already a valid
+ * EMPTY sector. The test uses its own database and directory so it is
+ * independent of test_fdb_github_issue_249, which leaves test_tsdb initialized.
+ */
+#define TEST_TS457_DIR         "fdb_ts457"
+#define TEST_TS457_NAME        "fdb_ts457"
+#define TEST_TS457_BLOB_SIZE   64
+
+static struct fdb_tsdb issue_457_tsdb;
+
+static fdb_time_t issue_457_get_time(void)
+{
+    static fdb_time_t time = 0;
+
+    time += TEST_TIME_STEP;
+    return time;
+}
+
+static bool issue_457_read_cb(fdb_tsl_t tsl, void *arg)
+{
+    struct fdb_blob blob;
+    uint8_t *data = arg;
+    size_t read_len;
+
+    read_len = fdb_blob_read((fdb_db_t)&issue_457_tsdb,
+            fdb_tsl_to_blob(tsl, fdb_blob_make(&blob, data, TEST_TS457_BLOB_SIZE)));
+    uassert_true(read_len == TEST_TS457_BLOB_SIZE);
+
+    return true;
+}
+
+static void test_fdb_github_issue_457(void)
+{
+    static const uint32_t used_sec_addr = 0;
+    static const uint32_t empty_sec_addr = TEST_SECTOR_SIZE;
+    uint32_t sec_size = TEST_SECTOR_SIZE, db_size = TEST_SECTOR_SIZE * 2;
+    rt_bool_t file_mode = true;
+    struct fdb_blob blob;
+    uint8_t data[TEST_TS457_BLOB_SIZE], buf[TEST_TS457_BLOB_SIZE];
+    uint8_t status_table[FDB_STORE_STATUS_TABLE_SIZE];
+    size_t item_size, remain_before, count = 0, i;
+
+    if (access(TEST_TS457_DIR, 0) < 0) {
+        mkdir(TEST_TS457_DIR, 0);
+    }
+
+    memset(data, 0xA5, sizeof(data));
+    memset(&issue_457_tsdb, 0, sizeof(struct fdb_tsdb));
+    fdb_tsdb_control(&issue_457_tsdb, FDB_TSDB_CTRL_SET_SEC_SIZE, &sec_size);
+    fdb_tsdb_control(&issue_457_tsdb, FDB_TSDB_CTRL_SET_FILE_MODE, &file_mode);
+    fdb_tsdb_control(&issue_457_tsdb, FDB_TSDB_CTRL_SET_MAX_SIZE, &db_size);
+    uassert_true(fdb_tsdb_init(&issue_457_tsdb, TEST_TS457_NAME, TEST_TS457_DIR,
+            issue_457_get_time, TEST_TS457_BLOB_SIZE, NULL) == FDB_NO_ERR);
+
+    fdb_tsl_clean(&issue_457_tsdb);
+
+    /* Fill the first sector up to the point where the next record would roll
+     * over, so it stays USING while the second sector stays EMPTY. */
+    remain_before = issue_457_tsdb.cur_sec.remain;
+    uassert_true(fdb_tsl_append(&issue_457_tsdb,
+            fdb_blob_make(&blob, data, sizeof(data))) == FDB_NO_ERR);
+    item_size = remain_before - issue_457_tsdb.cur_sec.remain;
+    count++;
+    while (issue_457_tsdb.cur_sec.remain >= item_size) {
+        uassert_true(fdb_tsl_append(&issue_457_tsdb,
+                fdb_blob_make(&blob, data, sizeof(data))) == FDB_NO_ERR);
+        count++;
+    }
+
+    uassert_true(fdb_tsl_query_count(&issue_457_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == count);
+    uassert_true(_fdb_read_status((fdb_db_t)&issue_457_tsdb, used_sec_addr, status_table,
+            FDB_SECTOR_STORE_STATUS_NUM) == FDB_SECTOR_STORE_USING);
+    uassert_true(_fdb_read_status((fdb_db_t)&issue_457_tsdb, empty_sec_addr, status_table,
+            FDB_SECTOR_STORE_STATUS_NUM) == FDB_SECTOR_STORE_EMPTY);
+
+    /* the first record sits at the bottom of the used sector */
+    memset(buf, 0x00, sizeof(buf));
+    uassert_true(_fdb_flash_read((fdb_db_t)&issue_457_tsdb,
+            used_sec_addr + TEST_SECTOR_SIZE - sizeof(buf), buf, sizeof(buf)) == FDB_NO_ERR);
+    for (i = 0; i < sizeof(buf); i++) {
+        uassert_true(buf[i] == 0xA5);
+    }
+
+    /* Plant a mark in the data area of the EMPTY sector, without touching its
+     * header. fdb_tsl_clean() must keep it: the sector is skipped. */
+    memset(buf, 0x5A, sizeof(buf));
+    uassert_true(_fdb_flash_write((fdb_db_t)&issue_457_tsdb,
+            empty_sec_addr + TEST_SECTOR_SIZE - sizeof(buf), buf, sizeof(buf), true) == FDB_NO_ERR);
+
+    fdb_tsl_clean(&issue_457_tsdb);
+
+    memset(buf, 0x00, sizeof(buf));
+    uassert_true(_fdb_flash_read((fdb_db_t)&issue_457_tsdb,
+            empty_sec_addr + TEST_SECTOR_SIZE - sizeof(buf), buf, sizeof(buf)) == FDB_NO_ERR);
+    for (i = 0; i < sizeof(buf); i++) {
+        uassert_true(buf[i] == 0x5A);
+    }
+    /* the sector that held records is erased and formatted back to EMPTY */
+    memset(buf, 0x00, sizeof(buf));
+    uassert_true(_fdb_flash_read((fdb_db_t)&issue_457_tsdb,
+            used_sec_addr + TEST_SECTOR_SIZE - sizeof(buf), buf, sizeof(buf)) == FDB_NO_ERR);
+    for (i = 0; i < sizeof(buf); i++) {
+        uassert_true(buf[i] == FDB_BYTE_ERASED);
+    }
+    uassert_true(_fdb_read_status((fdb_db_t)&issue_457_tsdb, used_sec_addr, status_table,
+            FDB_SECTOR_STORE_STATUS_NUM) == FDB_SECTOR_STORE_EMPTY);
+    uassert_true(fdb_tsl_query_count(&issue_457_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == 0);
+
+    /* reboot simulation */
+    uassert_true(fdb_tsdb_deinit(&issue_457_tsdb) == FDB_NO_ERR);
+    uassert_true(fdb_tsdb_init(&issue_457_tsdb, TEST_TS457_NAME, TEST_TS457_DIR,
+            issue_457_get_time, TEST_TS457_BLOB_SIZE, NULL) == FDB_NO_ERR);
+    uassert_true(fdb_tsl_query_count(&issue_457_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == 0);
+
+    {
+        uint8_t read_data[TEST_TS457_BLOB_SIZE];
+
+        memset(read_data, 0x00, sizeof(read_data));
+        uassert_true(fdb_tsl_append(&issue_457_tsdb,
+                fdb_blob_make(&blob, data, sizeof(data))) == FDB_NO_ERR);
+        fdb_tsl_iter(&issue_457_tsdb, issue_457_read_cb, read_data);
+        for (i = 0; i < sizeof(read_data); i++) {
+            uassert_true(read_data[i] == 0xA5);
+        }
+    }
+
+    uassert_true(fdb_tsdb_deinit(&issue_457_tsdb) == FDB_NO_ERR);
+}
+
 static void testcase(void)
 {
     UTEST_UNIT_RUN(test_fdb_tsdb_init_ex);
@@ -512,6 +642,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_tsdb_deinit);
 
     UTEST_UNIT_RUN(test_fdb_github_issue_249);
+    UTEST_UNIT_RUN(test_fdb_github_issue_457);
 }
 
 UTEST_TC_EXPORT(testcase, "packages.system.flashdb.tsdb", utest_tc_init, utest_tc_cleanup, 180);
