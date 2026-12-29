@@ -335,6 +335,24 @@ bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr);
 void tkit_fault_clear(void);
 
 /**
+ * Watch program requests whose address, length and data equal @p buf at
+ * @p addr. A backend which cannot report program requests (file mode) counts
+ * zero: it has no program-once rule to violate.
+ *
+ * @param db database whose backend is watched
+ * @param addr address inside the database
+ * @param buf bytes of the watched request
+ * @param size length of the watched request
+ */
+void tkit_program_watch(fdb_db_t db, uint32_t addr, const void *buf, size_t size);
+
+/** matching program requests observed since tkit_program_watch() */
+size_t tkit_program_watch_hits(void);
+
+/** stop watching; tkit_fault_clear() also clears the watch */
+void tkit_program_watch_clear(void);
+
+/**
  * Replace @p len bytes at absolute address @p addr of the persisted image by
  * @p buf. The sector is read, patched, erased and written back, so this is
  * legal on strict NOR flash too. The patch must stay inside one sector.

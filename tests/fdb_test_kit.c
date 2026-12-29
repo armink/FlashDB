@@ -568,6 +568,7 @@ void tkit_fault_clear(void)
 {
     int fd, n;
 
+    tkit_program_watch_clear();
     if (!tkit_cut.active) {
         return;
     }
@@ -613,12 +614,105 @@ bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr)
 
 void tkit_fault_clear(void)
 {
+    tkit_program_watch_clear();
 #if defined(FDB_TEST_USING_FLASH_SIM)
     flash_sim_fault_clear();
 #endif
 }
 
 #endif /* FDB_TEST_USING_FILE_MODE */
+
+/* --------------------------------------------------- program watch ---- */
+
+#if !FDB_TEST_USING_FILE_MODE && defined(FDB_TEST_USING_FLASH_SIM)
+
+#define TKIT_PROGRAM_WATCH_MAX        FDB_WG_ALIGN(1)
+
+struct tkit_program_watch {
+    bool active;
+    long offset;
+    size_t size;
+    uint8_t data[TKIT_PROGRAM_WATCH_MAX];
+    size_t hits;
+    int (*orig_write)(long offset, const uint8_t *buf, size_t size);
+};
+
+static struct tkit_program_watch tkit_watch;
+
+static int tkit_watch_write(long offset, const uint8_t *buf, size_t size)
+{
+    if (tkit_watch.active && offset == tkit_watch.offset &&
+        size == tkit_watch.size && memcmp(buf, tkit_watch.data, size) == 0) {
+        tkit_watch.hits++;
+    }
+    return tkit_watch.orig_write(offset, buf, size);
+}
+
+void tkit_program_watch(fdb_db_t db, uint32_t addr, const void *buf, size_t size)
+{
+    const struct fal_flash_dev *flash_dev;
+    struct fal_flash_dev *editable;
+
+    tkit_program_watch_clear();
+    if (db->storage.part == NULL || buf == NULL || size == 0 ||
+        size > sizeof(tkit_watch.data)) {
+        return;
+    }
+    flash_dev = fal_flash_device_find(TKIT_STORAGE_FLASH_NAME);
+    if (flash_dev == NULL || flash_dev->ops.write == NULL) {
+        return;
+    }
+    /* flash_sim_dev lives in writable memory; tkit_program_watch_clear() puts
+     * the original pointer back before any other test runs */
+    editable = (struct fal_flash_dev *)(uintptr_t)flash_dev;
+    tkit_watch.offset = (long)db->storage.part->offset + (long)addr;
+    tkit_watch.size = size;
+    memcpy(tkit_watch.data, buf, size);
+    tkit_watch.hits = 0;
+    tkit_watch.orig_write = editable->ops.write;
+    tkit_watch.active = true;
+    editable->ops.write = tkit_watch_write;
+}
+
+size_t tkit_program_watch_hits(void)
+{
+    return tkit_watch.hits;
+}
+
+void tkit_program_watch_clear(void)
+{
+    struct fal_flash_dev *editable;
+
+    if (!tkit_watch.active) {
+        return;
+    }
+    editable = (struct fal_flash_dev *)(uintptr_t)fal_flash_device_find(TKIT_STORAGE_FLASH_NAME);
+    if (editable != NULL) {
+        editable->ops.write = tkit_watch.orig_write;
+    }
+    tkit_watch.active = false;
+}
+
+#else
+
+void tkit_program_watch(fdb_db_t db, uint32_t addr, const void *buf, size_t size)
+{
+    (void)db;
+    (void)addr;
+    (void)buf;
+    (void)size;
+}
+
+size_t tkit_program_watch_hits(void)
+{
+    return 0;
+}
+
+void tkit_program_watch_clear(void)
+{
+}
+
+#endif /* !FDB_TEST_USING_FILE_MODE && defined(FDB_TEST_USING_FLASH_SIM) */
 
 fdb_err_t tkit_patch_bytes(fdb_db_t db, uint32_t addr, const void *buf, size_t len)
 {
