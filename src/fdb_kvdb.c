@@ -77,6 +77,9 @@
 #define SECTOR_DIRTY_OFFSET                      ((unsigned long)(&((struct sector_hdr_data *)0)->status_table.dirty))
 #define SECTOR_MAGIC_OFFSET                      ((unsigned long)(&((struct sector_hdr_data *)0)->magic))
 #define KV_HDR_DATA_SIZE                         (FDB_WG_ALIGN(sizeof(struct kv_hdr_data)))
+/* end of the header fields, aligned to the write granularity: sizeof() cannot
+ * be used because its trailing padding is not aligned to the write unit */
+#define KV_HDR_FIELDS_SIZE                       (FDB_WG_ALIGN(((unsigned long)(&((struct kv_hdr_data *)0)->value_len)) + sizeof(uint32_t)))
 #define KV_MAGIC_OFFSET                          ((unsigned long)(&((struct kv_hdr_data *)0)->magic))
 #define KV_LEN_OFFSET                            ((unsigned long)(&((struct kv_hdr_data *)0)->len))
 #define KV_NAME_LEN_OFFSET                       ((unsigned long)(&((struct kv_hdr_data *)0)->name_len))
@@ -830,8 +833,8 @@ static fdb_err_t write_kv_hdr(fdb_kvdb_t db, uint32_t addr, kv_hdr_data_t kv_hdr
     if (result != FDB_NO_ERR) {
         return result;
     }
-    /* write other header data */
-    result = _fdb_flash_write((fdb_db_t)db, addr + KV_MAGIC_OFFSET, &kv_hdr->magic, sizeof(struct kv_hdr_data) - KV_MAGIC_OFFSET, false);
+    /* write other header data, up to the aligned end of the fields */
+    result = _fdb_flash_write((fdb_db_t)db, addr + KV_MAGIC_OFFSET, &kv_hdr->magic, KV_HDR_FIELDS_SIZE - KV_MAGIC_OFFSET, false);
 
     return result;
 }
