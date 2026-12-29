@@ -79,6 +79,7 @@ static struct tkit_storage test_tsdb_storage;
 static struct tkit_storage issue_249_storage;
 static struct tkit_storage issue_457_storage;
 static struct tkit_storage issue_291_storage;
+static struct tkit_storage issue_448_storage;
 static int cur_times = 0;
 static struct test_tls_sector test_secs_info[10];
 static fdb_time_t test_db_start_time = 0x7FFFFFFF, test_db_end_time = 0;
@@ -699,6 +700,105 @@ static void test_fdb_github_issue_291(void)
     uassert_true(fdb_tsdb_deinit(&issue_291_tsdb) == FDB_NO_ERR);
 }
 
+/*
+ * issue #448: read_sector_info() ignored the result of the sector header read.
+ * On a fresh file mode database the sector files do not exist yet, so the read
+ * fails and the uninitialized stack header could still hold the magic of the
+ * previous sector. A failed read must be reported, never accepted.
+ */
+#define TEST_TS448_DIR         "fdb_ts448"
+#define TEST_TS448_NAME        "fdb_ts448"
+#define TEST_TS448_BLOB_SIZE   64
+
+static struct fdb_tsdb issue_448_tsdb;
+
+static fdb_time_t issue_448_get_time(void)
+{
+    static fdb_time_t time = 0;
+
+    time += TEST_TIME_STEP;
+    return time;
+}
+
+static bool issue_448_read_cb(fdb_tsl_t tsl, void *arg)
+{
+    struct fdb_blob blob;
+    uint8_t *data = arg;
+    size_t read_len;
+
+    read_len = fdb_blob_read((fdb_db_t)&issue_448_tsdb,
+            fdb_tsl_to_blob(tsl, fdb_blob_make(&blob, data, TEST_TS448_BLOB_SIZE)));
+    uassert_true(read_len == TEST_TS448_BLOB_SIZE);
+
+    return true;
+}
+
+static void issue_448_set_not_format(bool not_format)
+{
+    fdb_tsdb_control(&issue_448_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT, &not_format);
+}
+
+static fdb_err_t issue_448_open(void)
+{
+    return fdb_tsdb_init(&issue_448_tsdb, TEST_TS448_NAME, TEST_TS448_DIR,
+            issue_448_get_time, TEST_TS448_BLOB_SIZE, NULL);
+}
+
+static void test_fdb_github_issue_448(void)
+{
+    uint32_t sec_size = TEST_SECTOR_SIZE, db_size = TEST_SECTOR_SIZE * 2;
+    struct fdb_blob blob;
+    uint8_t data[TEST_TS448_BLOB_SIZE], read_data[TEST_TS448_BLOB_SIZE];
+
+    memset(data, 0xA5, sizeof(data));
+    memset(&issue_448_tsdb, 0, sizeof(struct fdb_tsdb));
+    tkit_storage_init(&issue_448_storage, TEST_TS448_DIR, sec_size, db_size);
+
+    /* an empty storage is formatted by a normal init and then works */
+    uassert_true(tkit_storage_format(&issue_448_storage));
+    tkit_storage_apply(&issue_448_storage, (fdb_db_t)&issue_448_tsdb);
+    uassert_int_equal(issue_448_open(), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsl_append(&issue_448_tsdb,
+            fdb_blob_make(&blob, data, sizeof(data))), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
+
+    /* the record written before the reboot is still there */
+    issue_448_set_not_format(true);
+    uassert_int_equal(issue_448_open(), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsl_query_count(&issue_448_tsdb, 0, INT32_MAX, FDB_TSL_WRITE), 1);
+    uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
+
+    /* the storage is empty again and init without format must fail */
+    uassert_true(tkit_storage_format(&issue_448_storage));
+    uassert_int_equal(issue_448_open(), FDB_READ_ERR);
+
+    /* a normal init formats the storage again */
+    issue_448_set_not_format(false);
+    uassert_int_equal(issue_448_open(), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsl_query_count(&issue_448_tsdb, 0, INT32_MAX, FDB_TSL_WRITE), 0);
+    uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
+
+    /* sector 0 is readable while the header read of sector 1 fails: the failed
+     * read must not reuse the header of sector 0 */
+    uassert_true(tkit_fault_read_cut((fdb_db_t)&issue_448_tsdb, sec_size));
+    issue_448_set_not_format(true);
+    uassert_int_equal(issue_448_open(), FDB_READ_ERR);
+
+    /* after the read fault is gone the database opens normally again */
+    tkit_fault_clear();
+    uassert_int_equal(issue_448_open(), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsl_append(&issue_448_tsdb,
+            fdb_blob_make(&blob, data, sizeof(data))), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
+
+    uassert_int_equal(issue_448_open(), FDB_NO_ERR);
+    uassert_int_equal(fdb_tsl_query_count(&issue_448_tsdb, 0, INT32_MAX, FDB_TSL_WRITE), 1);
+    memset(read_data, 0x00, sizeof(read_data));
+    fdb_tsl_iter(&issue_448_tsdb, issue_448_read_cb, read_data);
+    uassert_buf_equal(read_data, data, sizeof(data));
+    uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
+}
+
 static void testcase(void)
 {
     UTEST_UNIT_RUN(test_fdb_tsdb_init_ex);
@@ -715,6 +815,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_249);
     UTEST_UNIT_RUN(test_fdb_github_issue_457);
     UTEST_UNIT_RUN(test_fdb_github_issue_291);
+    UTEST_UNIT_RUN(test_fdb_github_issue_448);
 }
 
 UTEST_TC_EXPORT(testcase, "packages.system.flashdb.tsdb", utest_tc_init, utest_tc_cleanup, 180);
