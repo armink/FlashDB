@@ -119,83 +119,16 @@ struct test_kv{
 
 static struct fdb_kvdb test_kvdb;
 
+static struct tkit_storage test_kvdb_storage;
+
 static void test_fdb_kvdb_deinit(void);
-
-static rt_err_t dir_delete(const char* path)
-{
-    DIR* dir = NULL;
-    struct dirent* dirent = NULL;
-    char* full_path;
-    rt_err_t res = RT_EOK;
-
-    if (path == RT_NULL || path[0] == '\0')
-        return -ENOENT;
-
-    full_path = (char*)rt_malloc(DFS_PATH_MAX);
-    if (full_path == RT_NULL)
-        return -ENOMEM;
-
-    dir = opendir(path);
-    if (dir == RT_NULL)
-    {
-        rt_free(full_path);
-        return -ENOENT;
-    }
-
-    while (1)
-    {
-        dirent = readdir(dir);
-        if (dirent == RT_NULL)
-            break;
-        if (rt_strcmp(".", dirent->d_name) != 0 &&
-            rt_strcmp("..", dirent->d_name) != 0)
-        {
-            rt_snprintf(full_path, DFS_PATH_MAX, "%s/%s", path, dirent->d_name);
-            if (dirent->d_type == DT_REG)
-            {
-                if (unlink(full_path) != 0)
-                {
-                    LOG_W("cannot remove '%s'", full_path);
-                    res = -RT_ERROR;
-                }
-            }
-            else if (dirent->d_type == DT_DIR)
-            {
-                if (dir_delete(full_path) != RT_EOK)
-                {
-                    res = -RT_ERROR;
-                }
-            }
-        }
-    }
-    closedir(dir);
-    rt_free(full_path);
-
-    if (path[rt_strlen(path) - 1] != '/')
-    {
-        if (unlink(path) != 0)
-        {
-            LOG_W("cannot remove '%s'", path);
-            res = -RT_ERROR;
-        }
-    }
-
-    return res;
-}
 
 static void test_fdb_kvdb_init_by_sector_num(size_t sector_num)
 {
-    if (access(TEST_TS_PART_NAME, 0) < 0)
-    {
-        mkdir(TEST_TS_PART_NAME, 0);
-    }
+    uint32_t db_size = TEST_KVDB_SECTOR_SIZE * sector_num;
 
-    uint32_t sec_size = TEST_KVDB_SECTOR_SIZE, db_size = sec_size * sector_num;
-    rt_bool_t file_mode = true;
-
-    fdb_kvdb_control(&(test_kvdb), FDB_KVDB_CTRL_SET_SEC_SIZE, &sec_size);
-    fdb_kvdb_control(&(test_kvdb), FDB_KVDB_CTRL_SET_FILE_MODE, &file_mode);
-    fdb_kvdb_control(&(test_kvdb), FDB_KVDB_CTRL_SET_MAX_SIZE, &db_size);
+    uassert_true(tkit_storage_resize(&test_kvdb_storage, db_size));
+    tkit_storage_apply(&test_kvdb_storage, (fdb_db_t)&test_kvdb);
 
     uassert_true(fdb_kvdb_init(&test_kvdb, TEST_KVDB_NAME, TEST_TS_PART_NAME, NULL, NULL) == FDB_NO_ERR);
 }
@@ -1036,37 +969,10 @@ struct issue_59_kv_hdr
 /* Patch one header field of the persisted record and keep the other bytes. */
 static void issue_59_patch_kv(fdb_kv_t kv, size_t field_offset, uint32_t value)
 {
-    size_t unit = FDB_WG_ALIGN(sizeof(uint32_t));
     uint32_t addr = kv->addr.start + (uint32_t)field_offset;
-    uint32_t base = FDB_ALIGN_DOWN(addr, unit);
-    uint8_t buf[32];
 
-    uassert_true(unit <= sizeof(buf));
-    uassert_int_equal(_fdb_flash_read((fdb_db_t)&test_kvdb, base, buf, unit), FDB_NO_ERR);
-    memcpy(&buf[addr - base], &value, sizeof(value));
-    uassert_int_equal(_fdb_flash_write((fdb_db_t)&test_kvdb, base, buf, unit, true), FDB_NO_ERR);
-}
-
-/*
- * Shrink the file which holds the sector of the record. The file backend reports
- * a short read for the first access at or past the new end, so _fdb_flash_read()
- * returns FDB_READ_ERR there and the record cannot be read any more.
- */
-static void issue_59_truncate(fdb_kv_t kv, uint32_t sector_offset)
-{
-    char path[64];
-    uint32_t sec_addr = FDB_ALIGN_DOWN(kv->addr.start, TEST_KVDB_SECTOR_SIZE);
-    int fd;
-
-    snprintf(path, sizeof(path), "%s/%s.fdb.%u", TEST_TS_PART_NAME, TEST_KVDB_NAME,
-            (unsigned int)(sec_addr / TEST_KVDB_SECTOR_SIZE));
-    fd = open(path, O_RDWR);
-    uassert_true(fd >= 0);
-    if (fd < 0) {
-        return;
-    }
-    uassert_int_equal(ftruncate(fd, (off_t)sector_offset), 0);
-    close(fd);
+    uassert_int_equal(tkit_patch_bytes((fdb_db_t)&test_kvdb, addr, &value, sizeof(value)),
+            FDB_NO_ERR);
 }
 
 /* Format the database and store one small blob, then return its cache index. */
@@ -1124,18 +1030,15 @@ static void test_fdb_github_issue_59_cached_name_read_error(void)
     uint8_t value[_TKV_W + 1];
     size_t index;
 
-    uassert_true(test_kvdb.parent.file_mode);
-    if (!test_kvdb.parent.file_mode) {
-        return;
-    }
     memset(value, 0x59, sizeof(value));
     index = issue_59_prepare(key, value, sizeof(value), &kv);
 
     /* The name behind the cached address cannot be read: the hint must be
      * dropped instead of returning the record. */
-    issue_59_truncate(&kv, kv.addr.start % TEST_KVDB_SECTOR_SIZE + 1);
+    uassert_true(tkit_fault_read_cut((fdb_db_t)&test_kvdb, kv.addr.start + 1));
     uassert_null(fdb_kv_get_obj(&test_kvdb, key, &kv));
     uassert_int_equal(test_kvdb.kv_cache_table[index].addr, FDB_DATA_UNUSED);
+    tkit_fault_clear();
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
@@ -1146,17 +1049,14 @@ static void test_fdb_github_issue_59_header_read_error(void)
     uint8_t value[_TKV_W + 1];
     size_t index;
 
-    uassert_true(test_kvdb.parent.file_mode);
-    if (!test_kvdb.parent.file_mode) {
-        return;
-    }
     memset(value, 0x59, sizeof(value));
     index = issue_59_prepare(key, value, sizeof(value), &kv);
 
     /* Drop the cache hint, otherwise its name read fails before the header. */
     test_kvdb.kv_cache_table[index].addr = FDB_DATA_UNUSED;
-    issue_59_truncate(&kv, kv.addr.start % TEST_KVDB_SECTOR_SIZE);
+    uassert_true(tkit_fault_read_cut((fdb_db_t)&test_kvdb, kv.addr.start));
     uassert_null(fdb_kv_get_obj(&test_kvdb, key, &kv));
+    tkit_fault_clear();
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
@@ -1166,25 +1066,21 @@ static void test_fdb_github_issue_59_crc_data_read_error(void)
     struct fdb_blob blob;
     struct fdb_kv kv;
     uint8_t value[FDB_KV_NAME_MAX + _TKV_W + 1], read_value[sizeof(value)];
-    uint32_t name_addr, sector_offset;
+    uint32_t name_addr;
     size_t index;
 
-    uassert_true(test_kvdb.parent.file_mode);
-    if (!test_kvdb.parent.file_mode) {
-        return;
-    }
     memset(value, 0x59, sizeof(value));
     index = issue_59_prepare(key, value, sizeof(value), &kv);
 
     /* Keep the cached name readable and cut the value: the record read must
      * report the failed read instead of returning the damaged record. */
     name_addr = kv.addr.value - FDB_WG_ALIGN(kv.name_len);
-    sector_offset = name_addr % TEST_KVDB_SECTOR_SIZE + FDB_KV_NAME_MAX + 1;
-    issue_59_truncate(&kv, sector_offset);
+    uassert_true(tkit_fault_read_cut((fdb_db_t)&test_kvdb, name_addr + FDB_KV_NAME_MAX + 1));
     uassert_null(fdb_kv_get_obj(&test_kvdb, key, &kv));
     uassert_int_equal(test_kvdb.kv_cache_table[index].addr, FDB_DATA_UNUSED);
     uassert_int_equal(fdb_kv_get_blob(&test_kvdb, key,
             fdb_blob_make(&blob, read_value, sizeof(read_value))), 0);
+    tkit_fault_clear();
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
@@ -1194,13 +1090,9 @@ static void test_fdb_github_issue_59_record_name_read_error(void)
     struct fdb_kv kv;
     uint8_t value[_TKV_W + 1], name_crc_data[sizeof(uint32_t)], data[32];
     uint32_t value_len, crc = 0, data_len = FDB_WG_ALIGN(1);
-    uint32_t name_addr, new_len, sector_offset;
+    uint32_t name_addr, new_len;
     size_t index;
 
-    uassert_true(test_kvdb.parent.file_mode);
-    if (!test_kvdb.parent.file_mode) {
-        return;
-    }
     memset(key, 'n', sizeof(key) - 1);
     key[sizeof(key) - 1] = '\0';
     memset(value, 0x5A, sizeof(value));
@@ -1236,9 +1128,9 @@ static void test_fdb_github_issue_59_record_name_read_error(void)
     }
 
     /* Cut the name in half: the CRC read still succeeds, the name read fails. */
-    sector_offset = name_addr % TEST_KVDB_SECTOR_SIZE + data_len + 8;
-    issue_59_truncate(&kv, sector_offset);
+    uassert_true(tkit_fault_read_cut((fdb_db_t)&test_kvdb, name_addr + data_len + 8));
     uassert_null(fdb_kv_get_obj(&test_kvdb, key, &kv));
+    tkit_fault_clear();
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
@@ -1247,13 +1139,9 @@ static void test_fdb_github_issue_59_crc_name_read_error(void)
     char key[41];
     struct fdb_kv kv;
     uint8_t value[_TKV_W + 1];
-    uint32_t data_len = FDB_WG_ALIGN(1), name_addr, new_len, sector_offset;
+    uint32_t data_len = FDB_WG_ALIGN(1), name_addr, new_len;
     size_t index;
 
-    uassert_true(test_kvdb.parent.file_mode);
-    if (!test_kvdb.parent.file_mode) {
-        return;
-    }
     memset(key, 'c', sizeof(key) - 1);
     key[sizeof(key) - 1] = '\0';
     memset(value, 0x11, sizeof(value));
@@ -1270,9 +1158,9 @@ static void test_fdb_github_issue_59_crc_name_read_error(void)
     issue_59_patch_kv(&kv, offsetof(struct issue_59_kv_hdr, len), new_len);
 
     test_kvdb.kv_cache_table[index].addr = FDB_DATA_UNUSED;
-    sector_offset = name_addr % TEST_KVDB_SECTOR_SIZE + data_len + 8;
-    issue_59_truncate(&kv, sector_offset);
+    uassert_true(tkit_fault_read_cut((fdb_db_t)&test_kvdb, name_addr + data_len + 8));
     uassert_null(fdb_kv_get_obj(&test_kvdb, key, &kv));
+    tkit_fault_clear();
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
@@ -1297,8 +1185,8 @@ static void test_fdb_github_issue_59_iterator_read_error(void)
     uassert_int_equal(_fdb_flash_read((fdb_db_t)&test_kvdb, second.addr.value,
             damaged, sizeof(damaged)), FDB_NO_ERR);
     damaged[0] ^= 1;
-    uassert_int_equal(_fdb_flash_write((fdb_db_t)&test_kvdb, second.addr.value,
-            damaged, sizeof(damaged), true), FDB_NO_ERR);
+    uassert_int_equal(tkit_patch_bytes((fdb_db_t)&test_kvdb, second.addr.value,
+            damaged, sizeof(damaged)), FDB_NO_ERR);
 
     fdb_kv_iterator_init(&test_kvdb, &itr);
     uassert_true(fdb_kv_iterate(&test_kvdb, &itr));
@@ -1323,10 +1211,6 @@ static void test_fdb_github_issue_59_crc(void)
     uint8_t value[_TKV_W + 1], damaged[FDB_WG_ALIGN(1)];
     size_t index;
 
-    uassert_true(test_kvdb.parent.file_mode);
-    if (!test_kvdb.parent.file_mode) {
-        return;
-    }
     memset(value, 0xA5, sizeof(value));
     uassert_int_equal(fdb_kv_set_blob(&test_kvdb, key,
             fdb_blob_make(&blob, value, sizeof(value))), FDB_NO_ERR);
@@ -1334,12 +1218,13 @@ static void test_fdb_github_issue_59_crc(void)
     index = issue_59_cache_index(&test_kvdb, kv.addr.start);
     uassert_true(index < FDB_KV_CACHE_TABLE_SIZE);
 
-    /* Fault injection is restricted to the emulated file medium, not NOR programming. */
+    /* Damage the value through the sector image: strict NOR programming rejects
+     * writing a 1 bit back over a 0 bit, an erase and rewrite is always legal. */
     uassert_int_equal(_fdb_flash_read((fdb_db_t)&test_kvdb, kv.addr.value,
             damaged, sizeof(damaged)), FDB_NO_ERR);
     damaged[0] ^= 1;
-    uassert_int_equal(_fdb_flash_write((fdb_db_t)&test_kvdb, kv.addr.value,
-            damaged, sizeof(damaged), true), FDB_NO_ERR);
+    uassert_int_equal(tkit_patch_bytes((fdb_db_t)&test_kvdb, kv.addr.value,
+            damaged, sizeof(damaged)), FDB_NO_ERR);
     uassert_null(fdb_kv_get_obj(&test_kvdb, key, &kv));
     if (index < FDB_KV_CACHE_TABLE_SIZE) {
         uassert_int_equal(test_kvdb.kv_cache_table[index].addr, FDB_DATA_UNUSED);
@@ -1419,14 +1304,14 @@ static void test_fdb_github_issue_59_gc(void)
 
 #endif /* FDB_KV_USING_CACHE */
 
-/* Recovery fixtures use the file medium to restore interrupted-write status snapshots. */
+/* Recovery fixtures restore interrupted-write status snapshots by patching the sector image. */
 static void recovery_set_status(uint32_t addr, fdb_kv_status_t status)
 {
     uint8_t table[FDB_STATUS_TABLE_SIZE(FDB_KV_STATUS_NUM)];
 
     _fdb_set_status(table, FDB_KV_STATUS_NUM, status);
-    uassert_int_equal(_fdb_flash_write((fdb_db_t)&test_kvdb, addr,
-            table, sizeof(table), true), FDB_NO_ERR);
+    uassert_int_equal(tkit_patch_bytes((fdb_db_t)&test_kvdb, addr,
+            table, sizeof(table)), FDB_NO_ERR);
 }
 
 static void recovery_scan_case(bool next_sector, bool replacement_committed, bool damaged_value)
@@ -1491,8 +1376,8 @@ static void recovery_scan_case(bool next_sector, bool replacement_committed, boo
         uassert_int_equal(_fdb_flash_read((fdb_db_t)&test_kvdb, kv.addr.value,
                 value, _TKV_W), FDB_NO_ERR);
         value[0] ^= 1;
-        uassert_int_equal(_fdb_flash_write((fdb_db_t)&test_kvdb, kv.addr.value,
-                value, _TKV_W, true), FDB_NO_ERR);
+        uassert_int_equal(tkit_patch_bytes((fdb_db_t)&test_kvdb, kv.addr.value,
+                value, _TKV_W), FDB_NO_ERR);
     }
 
     for (i = 0; i < FDB_ARRAY_SIZE(pending_addr); i++)
@@ -1759,17 +1644,22 @@ static void test_fdb_github_issue_458(void)
 
 static rt_err_t utest_tc_init(void)
 {
-    dir_delete(TEST_TS_PART_NAME);
+    tkit_storage_init(&test_kvdb_storage, TEST_TS_PART_NAME, TEST_KVDB_SECTOR_SIZE,
+                      TEST_KVDB_SECTOR_SIZE * TEST_KVDB_SECTOR_NUM);
+    uassert_true(tkit_storage_format(&test_kvdb_storage));
     return RT_EOK;
 }
 
 static rt_err_t utest_tc_cleanup(void)
 {
+    tkit_fault_clear();
     if (test_kvdb.parent.init_ok)
     {
         fdb_kv_set_default(&test_kvdb);
         fdb_kvdb_deinit(&test_kvdb);
     }
+
+    tkit_storage_done();
 
     return RT_EOK;
 }

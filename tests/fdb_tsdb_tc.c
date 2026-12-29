@@ -18,6 +18,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include "fdb_test_kit.h"
+
 #if defined(RT_USING_UTEST) && defined(FDB_USING_TSDB)
 
 #define TEST_TS_PART_NAME             "fdb_tsdb1"
@@ -73,6 +75,9 @@ struct test_tls_sector {
 
 static char logbuf[10];
 static struct fdb_tsdb test_tsdb;
+static struct tkit_storage test_tsdb_storage;
+static struct tkit_storage issue_249_storage;
+static struct tkit_storage issue_457_storage;
 static int cur_times = 0;
 static struct test_tls_sector test_secs_info[10];
 static fdb_time_t test_db_start_time = 0x7FFFFFFF, test_db_end_time = 0;
@@ -85,18 +90,11 @@ static fdb_time_t get_time(void)
 
 static void test_fdb_tsdb_init_ex(void)
 {
-    if (access(TEST_TS_PART_NAME, 0) < 0)
-    {
-        mkdir(TEST_TS_PART_NAME, 0);
-    }
-
     uint32_t sec_size = TEST_SECTOR_SIZE, db_size = sec_size * 16;
-    rt_bool_t file_mode = true;
 
     memset(&test_tsdb, 0, sizeof(struct fdb_tsdb));
-    fdb_tsdb_control((fdb_tsdb_t)&(test_tsdb), FDB_TSDB_CTRL_SET_SEC_SIZE, &sec_size);
-    fdb_tsdb_control((fdb_tsdb_t)&(test_tsdb), FDB_TSDB_CTRL_SET_FILE_MODE, &file_mode);
-    fdb_tsdb_control((fdb_tsdb_t)&(test_tsdb), FDB_TSDB_CTRL_SET_MAX_SIZE, &db_size);
+    uassert_true(tkit_storage_resize(&test_tsdb_storage, db_size));
+    tkit_storage_apply(&test_tsdb_storage, (fdb_db_t)&test_tsdb);
 
     uassert_true(fdb_tsdb_init(&test_tsdb, "test_ts", TEST_TS_PART_NAME, get_time, 128, NULL) == FDB_NO_ERR);
 }
@@ -230,11 +228,17 @@ static rt_err_t utest_tc_init(void)
     cur_times = 0;
     rt_memset(&test_tsdb, 0, sizeof(struct fdb_tsdb));
 
+    tkit_storage_init(&test_tsdb_storage, TEST_TS_PART_NAME, TEST_SECTOR_SIZE,
+                      TEST_SECTOR_SIZE * 16);
+    uassert_true(tkit_storage_format(&test_tsdb_storage));
+
     return RT_EOK;
 }
 
 static rt_err_t utest_tc_cleanup(void)
 {
+    tkit_fault_clear();
+    tkit_storage_done();
     return RT_EOK;
 }
 
@@ -451,21 +455,16 @@ static void test_fdb_tsl_iter_by_time_1(void)
 
 static void test_fdb_github_issue_249(void)
 {
-    if (access("storage_tsdb", 0) < 0)
-    {
-        mkdir("storage_tsdb", 0);
-    }
-
     uint32_t sec_size = 16 * 1024, db_size = 512 * 1024, test_data_size = 0;
-    rt_bool_t file_mode = true, flag_not_format = false;
+    rt_bool_t flag_not_format = false;
     struct fdb_blob blob;
     uint8_t *data = NULL;
 
     memset(&test_tsdb, 0, sizeof(struct fdb_tsdb));
-    fdb_tsdb_control((fdb_tsdb_t) & (test_tsdb), FDB_TSDB_CTRL_SET_SEC_SIZE, &sec_size);
-    fdb_tsdb_control((fdb_tsdb_t) & (test_tsdb), FDB_TSDB_CTRL_SET_FILE_MODE, &file_mode);
-    fdb_tsdb_control((fdb_tsdb_t) & (test_tsdb), FDB_TSDB_CTRL_SET_NOT_FORMAT, &flag_not_format);
-    fdb_tsdb_control((fdb_tsdb_t) & (test_tsdb), FDB_TSDB_CTRL_SET_MAX_SIZE, &db_size);
+    tkit_storage_init(&issue_249_storage, "storage_tsdb", sec_size, db_size);
+    uassert_true(tkit_storage_format(&issue_249_storage));
+    tkit_storage_apply(&issue_249_storage, (fdb_db_t)&test_tsdb);
+    fdb_tsdb_control((fdb_tsdb_t)&test_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT, &flag_not_format);
 
     uassert_true(fdb_tsdb_init(&test_tsdb, "storage_tsdb", "storage_tsdb", get_time, 10*1024, NULL) == FDB_NO_ERR);
     /* clean status */
@@ -496,12 +495,13 @@ static void test_fdb_github_issue_249(void)
     }
     uassert_true(fdb_tsl_query_count(&test_tsdb, 2, 6, FDB_TSL_WRITE) == 3);
     uassert_true(fdb_tsl_query_count(&test_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == 3);
+    uassert_true(fdb_tsdb_deinit(&test_tsdb) == FDB_NO_ERR);
 }
 
 /*
  * issue #457: fdb_tsl_clean() must not erase a sector that is already a valid
- * EMPTY sector. The test uses its own database and directory so it is
- * independent of test_fdb_github_issue_249, which leaves test_tsdb initialized.
+ * EMPTY sector. The test uses its own database and storage so it is independent
+ * of test_fdb_github_issue_249.
  */
 #define TEST_TS457_DIR         "fdb_ts457"
 #define TEST_TS457_NAME        "fdb_ts457"
@@ -535,21 +535,16 @@ static void test_fdb_github_issue_457(void)
     static const uint32_t used_sec_addr = 0;
     static const uint32_t empty_sec_addr = TEST_SECTOR_SIZE;
     uint32_t sec_size = TEST_SECTOR_SIZE, db_size = TEST_SECTOR_SIZE * 2;
-    rt_bool_t file_mode = true;
     struct fdb_blob blob;
     uint8_t data[TEST_TS457_BLOB_SIZE], buf[TEST_TS457_BLOB_SIZE];
     uint8_t status_table[FDB_STORE_STATUS_TABLE_SIZE];
     size_t item_size, remain_before, count = 0, i;
 
-    if (access(TEST_TS457_DIR, 0) < 0) {
-        mkdir(TEST_TS457_DIR, 0);
-    }
-
     memset(data, 0xA5, sizeof(data));
     memset(&issue_457_tsdb, 0, sizeof(struct fdb_tsdb));
-    fdb_tsdb_control(&issue_457_tsdb, FDB_TSDB_CTRL_SET_SEC_SIZE, &sec_size);
-    fdb_tsdb_control(&issue_457_tsdb, FDB_TSDB_CTRL_SET_FILE_MODE, &file_mode);
-    fdb_tsdb_control(&issue_457_tsdb, FDB_TSDB_CTRL_SET_MAX_SIZE, &db_size);
+    tkit_storage_init(&issue_457_storage, TEST_TS457_DIR, sec_size, db_size);
+    uassert_true(tkit_storage_format(&issue_457_storage));
+    tkit_storage_apply(&issue_457_storage, (fdb_db_t)&issue_457_tsdb);
     uassert_true(fdb_tsdb_init(&issue_457_tsdb, TEST_TS457_NAME, TEST_TS457_DIR,
             issue_457_get_time, TEST_TS457_BLOB_SIZE, NULL) == FDB_NO_ERR);
 

@@ -13,6 +13,22 @@
 
 #include <string.h>
 
+#if FDB_TEST_USING_FILE_MODE
+#include <rtthread.h>
+#include <stdio.h>
+#include <fcntl.h>
+#if RT_VER_NUM <= 0x40003
+#include <dfs_posix.h>
+#else
+#include <dfs_file.h>
+#include <unistd.h>
+#endif
+#else
+#if defined(FDB_TEST_USING_FLASH_SIM)
+#include "flash_sim.h"
+#endif
+#endif
+
 fdb_err_t tkit_read(fdb_db_t db, uint32_t addr, void *buf, size_t size)
 {
     return _fdb_flash_read(db, addr, buf, size);
@@ -285,4 +301,348 @@ bool tkit_tsl_hdr_size_check(const uint8_t *img, uint32_t sec_addr, size_t sec_s
 
     return tsl.status == FDB_TSL_WRITE && tsl.time == time && tsl.log_len == log_len &&
            tsl.log_addr == sec_addr + sec_size - FDB_WG_ALIGN(log_len);
+}
+
+/* ---------------------------------------------------------- storage ---- */
+
+#define TKIT_SECTOR_MAX               4096u
+
+#if FDB_TEST_USING_FILE_MODE
+
+static rt_err_t tkit_dir_delete(const char *path)
+{
+    DIR *dir = NULL;
+    struct dirent *dirent = NULL;
+    char *full_path;
+    rt_err_t res = RT_EOK;
+
+    if (path == RT_NULL || path[0] == '\0')
+        return -ENOENT;
+
+    full_path = (char *)rt_malloc(DFS_PATH_MAX);
+    if (full_path == RT_NULL)
+        return -ENOMEM;
+
+    dir = opendir(path);
+    if (dir == RT_NULL)
+    {
+        rt_free(full_path);
+        return -ENOENT;
+    }
+
+    while (1)
+    {
+        dirent = readdir(dir);
+        if (dirent == RT_NULL)
+            break;
+        if (rt_strcmp(".", dirent->d_name) != 0 &&
+            rt_strcmp("..", dirent->d_name) != 0)
+        {
+            rt_snprintf(full_path, DFS_PATH_MAX, "%s/%s", path, dirent->d_name);
+            if (dirent->d_type == DT_REG)
+            {
+                if (unlink(full_path) != 0)
+                {
+                    rt_kprintf("cannot remove '%s'\n", full_path);
+                    res = -RT_ERROR;
+                }
+            }
+            else if (dirent->d_type == DT_DIR)
+            {
+                if (tkit_dir_delete(full_path) != RT_EOK)
+                {
+                    res = -RT_ERROR;
+                }
+            }
+        }
+    }
+    closedir(dir);
+    rt_free(full_path);
+
+    if (path[rt_strlen(path) - 1] != '/')
+    {
+        if (unlink(path) != 0)
+        {
+            rt_kprintf("cannot remove '%s'\n", path);
+            res = -RT_ERROR;
+        }
+    }
+
+    return res;
+}
+
+/*
+ * Mirror of fdb_file.c's private get_db_file_path(): the database name is
+ * truncated to 8 characters and the sector index follows the ".fdb." suffix.
+ */
+static void tkit_file_sector_path(fdb_db_t db, uint32_t addr, char *path, size_t size)
+{
+    uint32_t sec_addr = FDB_ALIGN_DOWN(addr, db->sec_size);
+
+    snprintf(path, size, "%s/%.8s.fdb.%u", db->storage.dir, db->name,
+             (unsigned int)(sec_addr / db->sec_size));
+}
+
+struct tkit_cut_state {
+    bool active;
+    fdb_db_t db;
+    uint32_t addr;
+    char path[128];
+    uint32_t offset;
+    size_t len;
+    uint8_t tail[TKIT_SECTOR_MAX];
+};
+static struct tkit_cut_state tkit_cut;
+
+#else /* !FDB_TEST_USING_FILE_MODE */
+
+/* FAL keeps its partition magic word private to fal_partition.c */
+#define TKIT_FAL_PART_MAGIC_WORD      0x45503130u
+
+static const struct fal_partition *tkit_fal_def_table;
+static size_t tkit_fal_def_len;
+
+static void tkit_fal_save_default(void)
+{
+    if (tkit_fal_def_table == NULL) {
+        fal_init();
+        tkit_fal_def_table = fal_get_partition_table(&tkit_fal_def_len);
+    }
+}
+
+#endif /* FDB_TEST_USING_FILE_MODE */
+
+void tkit_storage_init(struct tkit_storage *s, const char *name,
+                       uint32_t sec_size, uint32_t max_size)
+{
+    memset(s, 0, sizeof(*s));
+    s->name = name;
+    s->sec_size = sec_size;
+    s->max_size = max_size;
+
+#if !FDB_TEST_USING_FILE_MODE
+    tkit_fal_save_default();
+    s->part.magic_word = TKIT_FAL_PART_MAGIC_WORD;
+    strncpy(s->part.name, name, FAL_DEV_NAME_MAX - 1);
+    strncpy(s->part.flash_name, TKIT_STORAGE_FLASH_NAME, FAL_DEV_NAME_MAX - 1);
+    s->part.offset = 0;
+    s->part.len = max_size;
+#endif
+}
+
+bool tkit_storage_format(struct tkit_storage *s)
+{
+#if !FDB_TEST_USING_FILE_MODE
+    fal_set_partition_table_temp(&s->part, 1);
+    return fal_partition_erase(&s->part, 0, s->max_size) >= 0;
+#else
+    tkit_dir_delete(s->name);
+    if (access(s->name, 0) < 0) {
+        return mkdir(s->name, 0) == 0;
+    }
+    return true;
+#endif
+}
+
+bool tkit_storage_resize(struct tkit_storage *s, uint32_t max_size)
+{
+    uint32_t old_size = s->max_size;
+
+    s->max_size = max_size;
+#if !FDB_TEST_USING_FILE_MODE
+    s->part.len = max_size;
+    fal_set_partition_table_temp(&s->part, 1);
+    if (max_size > old_size) {
+        /* only the new tail is erased, the old data below stays valid */
+        return fal_partition_erase(&s->part, old_size, max_size - old_size) >= 0;
+    }
+#endif
+    return true;
+}
+
+/* the control commands of KVDB and TSDB differ, the storage only needs three */
+enum tkit_storage_ctrl {
+    TKIT_CTRL_SEC_SIZE,
+    TKIT_CTRL_FILE_MODE,
+    TKIT_CTRL_MAX_SIZE,
+};
+
+static void tkit_storage_control(fdb_db_t db, enum tkit_storage_ctrl ctrl, void *arg)
+{
+    if (db->type == FDB_DB_TYPE_KV) {
+        int cmd = FDB_KVDB_CTRL_SET_MAX_SIZE;
+
+        if (ctrl == TKIT_CTRL_SEC_SIZE) {
+            cmd = FDB_KVDB_CTRL_SET_SEC_SIZE;
+        } else if (ctrl == TKIT_CTRL_FILE_MODE) {
+            cmd = FDB_KVDB_CTRL_SET_FILE_MODE;
+        }
+        fdb_kvdb_control((fdb_kvdb_t)db, cmd, arg);
+    } else {
+        int cmd = FDB_TSDB_CTRL_SET_MAX_SIZE;
+
+        if (ctrl == TKIT_CTRL_SEC_SIZE) {
+            cmd = FDB_TSDB_CTRL_SET_SEC_SIZE;
+        } else if (ctrl == TKIT_CTRL_FILE_MODE) {
+            cmd = FDB_TSDB_CTRL_SET_FILE_MODE;
+        }
+        fdb_tsdb_control((fdb_tsdb_t)db, cmd, arg);
+    }
+}
+
+void tkit_storage_apply(struct tkit_storage *s, fdb_db_t db)
+{
+    uint32_t sec_size = s->sec_size;
+
+    tkit_storage_control(db, TKIT_CTRL_SEC_SIZE, &sec_size);
+#if FDB_TEST_USING_FILE_MODE
+    bool file_mode = true;
+    uint32_t max_size = s->max_size;
+
+    tkit_storage_control(db, TKIT_CTRL_FILE_MODE, &file_mode);
+    tkit_storage_control(db, TKIT_CTRL_MAX_SIZE, &max_size);
+#else
+    /* the database size comes from the partition length */
+    fal_set_partition_table_temp(&s->part, 1);
+#endif
+}
+
+void tkit_storage_done(void)
+{
+#if !FDB_TEST_USING_FILE_MODE
+    if (tkit_fal_def_table != NULL) {
+        fal_set_partition_table_temp((struct fal_partition *)tkit_fal_def_table,
+                                     tkit_fal_def_len);
+    }
+#endif
+}
+
+/* ------------------------------------------------------- faults / damage ---- */
+
+#if FDB_TEST_USING_FILE_MODE
+
+bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr)
+{
+    uint32_t sec = FDB_ALIGN_DOWN(addr, db->sec_size);
+    uint32_t offset = addr - sec;
+    size_t len;
+    int fd, n;
+
+    if (db->sec_size > TKIT_SECTOR_MAX || tkit_cut.active) {
+        return false;
+    }
+    len = db->sec_size - offset;
+    if (len == 0) {
+        return false;
+    }
+
+    tkit_file_sector_path(db, addr, tkit_cut.path, sizeof(tkit_cut.path));
+    fd = open(tkit_cut.path, O_RDWR);
+    if (fd < 0) {
+        return false;
+    }
+    /* the file can no longer be read past the cut, save the tail to put it back */
+    if (lseek(fd, (off_t)offset, SEEK_SET) < 0) {
+        close(fd);
+        return false;
+    }
+    n = read(fd, tkit_cut.tail, len);
+    if (n < 0 || (size_t)n != len || ftruncate(fd, (off_t)offset) != 0) {
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    tkit_cut.active = true;
+    tkit_cut.db = db;
+    tkit_cut.addr = addr;
+    tkit_cut.offset = offset;
+    tkit_cut.len = len;
+#if FDB_USING_READ_CACHE
+    _fdb_read_cache_invalidate(db, addr);
+#endif
+    return true;
+}
+
+void tkit_fault_clear(void)
+{
+    int fd, n;
+
+    if (!tkit_cut.active) {
+        return;
+    }
+    fd = open(tkit_cut.path, O_RDWR);
+    if (fd >= 0) {
+        if (lseek(fd, (off_t)tkit_cut.offset, SEEK_SET) >= 0) {
+            n = write(fd, tkit_cut.tail, tkit_cut.len);
+            (void)n;
+        }
+        close(fd);
+    }
+#if FDB_USING_READ_CACHE
+    _fdb_read_cache_invalidate(tkit_cut.db, tkit_cut.addr);
+#endif
+    tkit_cut.active = false;
+    tkit_cut.db = NULL;
+}
+
+#else /* !FDB_TEST_USING_FILE_MODE */
+
+bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr)
+{
+#if defined(FDB_TEST_USING_FLASH_SIM)
+    uint32_t sec_end;
+
+    if (db->storage.part == NULL) {
+        return false;
+    }
+    sec_end = FDB_ALIGN_DOWN(addr, db->sec_size) + db->sec_size;
+    flash_sim_fault_set(FLASH_SIM_FAULT_READ,
+                        db->storage.part->offset + (long)addr,
+                        (size_t)(sec_end - addr));
+#if FDB_USING_READ_CACHE
+    _fdb_read_cache_invalidate(db, addr);
+#endif
+    return true;
+#else
+    (void)db;
+    (void)addr;
+    return false;
+#endif
+}
+
+void tkit_fault_clear(void)
+{
+#if defined(FDB_TEST_USING_FLASH_SIM)
+    flash_sim_fault_clear();
+#endif
+}
+
+#endif /* FDB_TEST_USING_FILE_MODE */
+
+fdb_err_t tkit_patch_bytes(fdb_db_t db, uint32_t addr, const void *buf, size_t len)
+{
+    static uint8_t sec_img[TKIT_SECTOR_MAX];
+    uint32_t sec, offset;
+    fdb_err_t result;
+
+    if (db->sec_size == 0 || db->sec_size > sizeof(sec_img)) {
+        return FDB_WRITE_ERR;
+    }
+    sec = FDB_ALIGN_DOWN(addr, db->sec_size);
+    offset = addr - sec;
+    if (len > db->sec_size - offset) {
+        return FDB_WRITE_ERR;
+    }
+
+    result = _fdb_flash_read(db, sec, sec_img, db->sec_size);
+    if (result != FDB_NO_ERR) {
+        return result;
+    }
+    memcpy(sec_img + offset, buf, len);
+    result = _fdb_flash_erase(db, sec, db->sec_size);
+    if (result != FDB_NO_ERR) {
+        return result;
+    }
+    return _fdb_flash_write(db, sec, sec_img, db->sec_size, true);
 }
