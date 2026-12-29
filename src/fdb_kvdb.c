@@ -1193,8 +1193,12 @@ static bool do_gc(kv_sec_info_t sector, void *arg1, void *arg2)
 
     if (sector->check_ok && (sector->status.dirty == FDB_SECTOR_DIRTY_TRUE || sector->status.dirty == FDB_SECTOR_DIRTY_GC)) {
         uint8_t status_table[FDB_DIRTY_STATUS_TABLE_SIZE];
-        /* change the sector status to GC */
-        _fdb_write_status((fdb_db_t)db, sector->addr + SECTOR_DIRTY_OFFSET, status_table, FDB_SECTOR_DIRTY_STATUS_NUM, FDB_SECTOR_DIRTY_GC, true);
+        /* an interrupted GC already holds this marker: programming the phrase
+         * again would fail on a flash which allows one program per unit */
+        if (sector->status.dirty == FDB_SECTOR_DIRTY_TRUE) {
+            /* change the sector status to GC */
+            _fdb_write_status((fdb_db_t)db, sector->addr + SECTOR_DIRTY_OFFSET, status_table, FDB_SECTOR_DIRTY_STATUS_NUM, FDB_SECTOR_DIRTY_GC, true);
+        }
         /* search all KV */
         kv.addr.start = sector->addr + SECTOR_HDR_DATA_SIZE;
         do {

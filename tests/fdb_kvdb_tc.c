@@ -1642,6 +1642,90 @@ static void test_fdb_github_issue_458(void)
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
+static void issue_454_sec_status(uint32_t sec_addr, struct tkit_sec *sec)
+{
+    uint8_t hdr[TKIT_SEC_HDR_SIZE];
+
+    uassert_int_equal(_fdb_flash_read((fdb_db_t)&test_kvdb, sec_addr, hdr, sizeof(hdr)), FDB_NO_ERR);
+    tkit_sec_decode(hdr, sec);
+}
+
+/* the recovery of an interrupted GC reuses its DIRTY_GC marker, it must not
+ * program that status phrase again */
+static void test_fdb_github_issue_454(void)
+{
+    const char *keys[] = {"k00", "k01", "k02", "k03", "k04", "k05", "k06"};
+    static uint8_t value[TEST_KV_VALUE_LEN], read_value[TEST_KV_VALUE_LEN];
+    struct fdb_blob blob;
+    struct tkit_sec sec;
+    uint8_t dirty[FDB_DIRTY_STATUS_TABLE_SIZE];
+    size_t i, hits = 0, marker_off, marker_len;
+    uint32_t victim = 0, marker_addr;
+    bool not_format;
+    fdb_err_t result;
+
+    memset(value, 0x54, sizeof(value));
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+
+    /* Three of the four sectors hold 3 KVs each, so only one stays empty: at that
+     * threshold the recovery of a DIRTY_GC sector runs the GC itself. */
+    for (i = 0; i < FDB_ARRAY_SIZE(keys); i++) {
+        uassert_int_equal(fdb_kv_set_blob(&test_kvdb, keys[i],
+                fdb_blob_make(&blob, value, sizeof(value))), FDB_NO_ERR);
+    }
+    for (i = 0; i < TEST_KVDB_SECTOR_NUM; i++) {
+        issue_454_sec_status((uint32_t)(i * TEST_KVDB_SECTOR_SIZE), &sec);
+        uassert_true(sec.hdr_ok);
+        uassert_int_equal(sec.store, i < TEST_KVDB_SECTOR_NUM - 1 ?
+                FDB_SECTOR_STORE_USING : FDB_SECTOR_STORE_EMPTY);
+    }
+
+    /* The GC of sector 0 had programmed its marker and was cut before moving its KVs. */
+    _fdb_set_status(dirty, FDB_SECTOR_DIRTY_STATUS_NUM, FDB_SECTOR_DIRTY_GC);
+    uassert_int_equal(tkit_patch_bytes((fdb_db_t)&test_kvdb,
+            victim + FDB_STORE_STATUS_TABLE_SIZE, dirty, sizeof(dirty)), FDB_NO_ERR);
+    uassert_int_equal(_fdb_read_status((fdb_db_t)&test_kvdb,
+            victim + FDB_STORE_STATUS_TABLE_SIZE, dirty, FDB_SECTOR_DIRTY_STATUS_NUM),
+            FDB_SECTOR_DIRTY_GC);
+
+    /* the exact program request do_gc() would make for the marker at this granularity */
+    marker_off = _fdb_set_status(dirty, FDB_SECTOR_DIRTY_STATUS_NUM, FDB_SECTOR_DIRTY_GC);
+    marker_len = _TKV_W;
+    marker_addr = victim + FDB_STORE_STATUS_TABLE_SIZE + (uint32_t)marker_off;
+    tkit_program_watch((fdb_db_t)&test_kvdb, marker_addr, dirty + marker_off, marker_len);
+
+    uassert_int_equal(fdb_kvdb_deinit(&test_kvdb), FDB_NO_ERR);
+    not_format = true;
+    fdb_kvdb_control(&test_kvdb, FDB_KVDB_CTRL_SET_NOT_FORMAT, &not_format);
+    result = fdb_kvdb_init(&test_kvdb, TEST_KVDB_NAME, TEST_TS_PART_NAME, NULL, NULL);
+    hits = tkit_program_watch_hits();
+    tkit_program_watch_clear();
+    if (hits != 0) {
+        rt_kprintf("[issue454] reprogrammed DIRTY_GC marker addr=0x%08" PRIX32
+                " len=%" PRIu32 " gran=%d hits=%" PRIu32 "\n",
+                marker_addr, (uint32_t)marker_len, (int)FDB_WRITE_GRAN, (uint32_t)hits);
+    }
+    uassert_int_equal(result, FDB_NO_ERR);
+    uassert_int_equal((int)hits, 0);
+
+    /* the GC had to run: the victim sector is formatted and every KV survived */
+    issue_454_sec_status(victim, &sec);
+    uassert_true(sec.hdr_ok);
+    uassert_int_equal(sec.store, FDB_SECTOR_STORE_EMPTY);
+    uassert_int_equal(sec.dirty, FDB_SECTOR_DIRTY_FALSE);
+    for (i = 0; i < FDB_ARRAY_SIZE(keys); i++) {
+        uassert_int_equal(fdb_kv_get_blob(&test_kvdb, keys[i],
+                fdb_blob_make(&blob, read_value, sizeof(read_value))), sizeof(value));
+        uassert_buf_equal(read_value, value, sizeof(value));
+    }
+
+    uassert_int_equal(fdb_kvdb_deinit(&test_kvdb), FDB_NO_ERR);
+    not_format = false;
+    fdb_kvdb_control(&test_kvdb, FDB_KVDB_CTRL_SET_NOT_FORMAT, &not_format);
+    test_fdb_kvdb_init();
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+}
+
 static rt_err_t utest_tc_init(void)
 {
     tkit_storage_init(&test_kvdb_storage, TEST_TS_PART_NAME, TEST_KVDB_SECTOR_SIZE,
@@ -1684,6 +1768,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_443_sector_status);
     UTEST_UNIT_RUN(test_fdb_github_issue_441);
     UTEST_UNIT_RUN(test_fdb_github_issue_458);
+    UTEST_UNIT_RUN(test_fdb_github_issue_454);
 #ifdef FDB_KV_USING_CACHE
     UTEST_UNIT_RUN(test_fdb_github_issue_59_max_key);
     UTEST_UNIT_RUN(test_fdb_github_issue_59_cached_name_read_error);
