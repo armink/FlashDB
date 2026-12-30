@@ -1917,6 +1917,38 @@ static void test_fdb_github_issue_453(void)
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
+/* When power goes after the status of a KV was written and before its header, the KVs after it
+ * start a little further. After a reboot, no KV may go on top of the last one because of this gap. */
+static void test_fdb_github_issue_461(void)
+{
+    const char *keys[] = {"before", "ff_tail", "next"};
+    uint8_t values[FDB_ARRAY_SIZE(keys)][_TKV_W + 1];
+    struct fdb_blob blob;
+    struct fdb_kv kv;
+    size_t i;
+
+    /* only a value that looks erased at its end can be hit without anyone noticing at once */
+    memset(values, 0x5A, sizeof(values));
+    memset(values[1], 0xFF, sizeof(values[1]));
+
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+    for (i = 0; i < FDB_ARRAY_SIZE(keys); i++)
+    {
+        uassert_int_equal(fdb_kv_set_blob(&test_kvdb, keys[i],
+                fdb_blob_make(&blob, values[i], sizeof(values[i]))), FDB_NO_ERR);
+        if (i == 0)
+        {
+            uassert_not_null(fdb_kv_get_obj(&test_kvdb, keys[i], &kv));
+            recovery_set_status(kv.addr.start + kv.len, FDB_KV_PRE_WRITE);
+        }
+        free_addr_reboot();
+    }
+    for (i = 0; i < FDB_ARRAY_SIZE(keys); i++)
+    {
+        free_addr_check(keys[i], values[i], sizeof(values[i]));
+    }
+}
+
 static rt_err_t utest_tc_init(void)
 {
     tkit_storage_init(&test_kvdb_storage, TEST_TS_PART_NAME, TEST_KVDB_SECTOR_SIZE,
@@ -1961,6 +1993,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_458);
     UTEST_UNIT_RUN(test_fdb_github_issue_454);
     UTEST_UNIT_RUN(test_fdb_github_issue_453);
+    UTEST_UNIT_RUN(test_fdb_github_issue_461);
 #ifdef FDB_KV_USING_CACHE
     UTEST_UNIT_RUN(test_fdb_github_issue_59_max_key);
     UTEST_UNIT_RUN(test_fdb_github_issue_59_cached_name_read_error);
