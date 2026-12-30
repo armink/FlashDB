@@ -100,6 +100,13 @@
         if (((fdb_db_t)db)->unlock) ((fdb_db_t)db)->unlock((fdb_db_t)db);      \
     } while(0);
 
+/* run @_expr, keep the result and return it when it is not FDB_NO_ERR */
+#define KV_TRY(_expr)                                                          \
+    do {                                                                       \
+        result = (_expr);                                                      \
+        if (result != FDB_NO_ERR) return result;                               \
+    } while (0);
+
 #define VER_NUM_KV_NAME                         "__ver_num__"
 
 struct sector_hdr_data {
@@ -145,10 +152,11 @@ struct gc_cb_args {
     fdb_kvdb_t db;
     size_t setting_free_size;
     size_t last_gc_sec_addr;
+    fdb_err_t result;
 };
 
-static void gc_collect(fdb_kvdb_t db);
-static void gc_collect_by_free_size(fdb_kvdb_t db, size_t free_size);
+static fdb_err_t gc_collect(fdb_kvdb_t db);
+static fdb_err_t gc_collect_by_free_size(fdb_kvdb_t db, size_t free_size);
 
 #ifdef FDB_KV_USING_CACHE
 static void update_sector_cache(fdb_kvdb_t db, kv_sec_info_t sector)
@@ -829,14 +837,11 @@ static fdb_err_t write_kv_hdr(fdb_kvdb_t db, uint32_t addr, kv_hdr_data_t kv_hdr
 {
     fdb_err_t result = FDB_NO_ERR;
     /* write the status will by write granularity */
-    result = _fdb_write_status((fdb_db_t)db, addr, kv_hdr->status_table, FDB_KV_STATUS_NUM, FDB_KV_PRE_WRITE, false);
-    if (result != FDB_NO_ERR) {
-        return result;
-    }
+    KV_TRY(_fdb_write_status((fdb_db_t)db, addr, kv_hdr->status_table, FDB_KV_STATUS_NUM, FDB_KV_PRE_WRITE, false));
     /* write other header data, up to the aligned end of the fields */
-    result = _fdb_flash_write((fdb_db_t)db, addr + KV_MAGIC_OFFSET, &kv_hdr->magic, KV_HDR_FIELDS_SIZE - KV_MAGIC_OFFSET, false);
+    KV_TRY(_fdb_flash_write((fdb_db_t)db, addr + KV_MAGIC_OFFSET, &kv_hdr->magic, KV_HDR_FIELDS_SIZE - KV_MAGIC_OFFSET, false));
 
-    return result;
+    return FDB_NO_ERR;
 }
 
 static fdb_err_t format_sector(fdb_kvdb_t db, uint32_t addr, uint32_t combined_value)
@@ -1086,7 +1091,7 @@ static fdb_err_t move_kv(fdb_kvdb_t db, fdb_kv_t kv)
 
     /* prepare to delete the current KV */
     if (kv->status == FDB_KV_WRITE) {
-        del_kv(db, NULL, kv, false);
+        KV_TRY(del_kv(db, NULL, kv, false));
     }
 
     if ((kv_addr = alloc_kv(db, &sector, kv->len)) != FAILED_ADDR) {
@@ -1097,8 +1102,7 @@ static fdb_err_t move_kv(fdb_kvdb_t db, fdb_kv_t kv)
             /* check the KV in flash is already create success */
             if (find_kv_no_cache(db, name, &kv_bak)) {
                 /* already create success, don't need to duplicate */
-                result = FDB_NO_ERR;
-                goto __exit;
+                goto __retire;
             }
         }
     } else {
@@ -1110,9 +1114,9 @@ static fdb_err_t move_kv(fdb_kvdb_t db, fdb_kv_t kv)
         size_t len, size, kv_len = kv->len;
 
         /* update the new KV sector status first */
-        update_sec_status(db, &sector, kv->len, NULL);
+        KV_TRY(update_sec_status(db, &sector, kv->len, NULL));
 
-        _fdb_write_status((fdb_db_t)db, kv_addr, status_table, FDB_KV_STATUS_NUM, FDB_KV_PRE_WRITE, false);
+        KV_TRY(_fdb_write_status((fdb_db_t)db, kv_addr, status_table, FDB_KV_STATUS_NUM, FDB_KV_PRE_WRITE, false));
         kv_len -= KV_MAGIC_OFFSET;
         for (len = 0, size = 0; len < kv_len; len += size) {
             if (len + sizeof(buf) < kv_len) {
@@ -1120,10 +1124,10 @@ static fdb_err_t move_kv(fdb_kvdb_t db, fdb_kv_t kv)
             } else {
                 size = kv_len - len;
             }
-            _fdb_flash_read((fdb_db_t)db, kv->addr.start + KV_MAGIC_OFFSET + len, (uint32_t *) buf, FDB_WG_ALIGN(size));
-            result = _fdb_flash_write((fdb_db_t)db, kv_addr + KV_MAGIC_OFFSET + len, (uint32_t *) buf, size, true);
+            KV_TRY(_fdb_flash_read((fdb_db_t)db, kv->addr.start + KV_MAGIC_OFFSET + len, (uint32_t *) buf, FDB_WG_ALIGN(size)));
+            KV_TRY(_fdb_flash_write((fdb_db_t)db, kv_addr + KV_MAGIC_OFFSET + len, (uint32_t *) buf, size, true));
         }
-        _fdb_write_status((fdb_db_t)db, kv_addr, status_table, FDB_KV_STATUS_NUM, FDB_KV_WRITE, true);
+        KV_TRY(_fdb_write_status((fdb_db_t)db, kv_addr, status_table, FDB_KV_STATUS_NUM, FDB_KV_WRITE, true));
 
 #ifdef FDB_KV_USING_CACHE
         update_sector_empty_addr_cache(db, FDB_ALIGN_DOWN(kv_addr, db_sec_size(db)),
@@ -1134,39 +1138,46 @@ static fdb_err_t move_kv(fdb_kvdb_t db, fdb_kv_t kv)
 
     FDB_DEBUG("Moved the KV (%.*s) from 0x%08" PRIX32 " to 0x%08" PRIX32 ".\n", kv->name_len, kv->name, kv->addr.start, kv_addr);
 
-__exit:
-    del_kv(db, NULL, kv, true);
-
-    return result;
+__retire:
+    return del_kv(db, NULL, kv, true);
 }
 
-static uint32_t new_kv(fdb_kvdb_t db, kv_sec_info_t sector, size_t kv_size)
+static uint32_t new_kv(fdb_kvdb_t db, kv_sec_info_t sector, size_t kv_size, fdb_err_t *result)
 {
     bool already_gc = false;
     uint32_t empty_kv = FAILED_ADDR;
+    fdb_err_t gc_result = FDB_NO_ERR;
 
+    *result = FDB_NO_ERR;
 __retry:
 
     if ((empty_kv = alloc_kv(db, sector, kv_size)) == FAILED_ADDR) {
         if (db->gc_request && !already_gc) {
             FDB_DEBUG("Alloc an KV (size %" PRIu32 ") failed when new KV. Now will GC then retry.\n", (uint32_t)kv_size);
-            gc_collect_by_free_size(db, kv_size);
+            gc_result = gc_collect_by_free_size(db, kv_size);
             already_gc = true;
+            if (gc_result != FDB_NO_ERR) {
+                *result = gc_result;
+                return FAILED_ADDR;
+            }
             goto __retry;
         } else if (already_gc) {
             FDB_INFO("Error: Alloc an KV (size %" PRIuLEAST16 ") failed after GC. KV full.\n", kv_size);
             db->gc_request = false;
         }
     }
+    if (empty_kv == FAILED_ADDR && *result == FDB_NO_ERR) {
+        *result = FDB_SAVED_FULL;
+    }
 
     return empty_kv;
 }
 
-static uint32_t new_kv_ex(fdb_kvdb_t db, kv_sec_info_t sector, size_t key_len, size_t buf_len)
+static uint32_t new_kv_ex(fdb_kvdb_t db, kv_sec_info_t sector, size_t key_len, size_t buf_len, fdb_err_t *result)
 {
     size_t kv_len = KV_HDR_DATA_SIZE + FDB_WG_ALIGN(key_len) + FDB_WG_ALIGN(buf_len);
 
-    return new_kv(db, sector, kv_len);
+    return new_kv(db, sector, kv_len, result);
 }
 
 static bool gc_check_cb(kv_sec_info_t sector, void *arg1, void *arg2)
@@ -1190,6 +1201,7 @@ static bool do_gc(kv_sec_info_t sector, void *arg1, void *arg2)
     struct gc_cb_args *gc = (struct gc_cb_args *)arg1;
     fdb_kvdb_t db = gc->db;
     uint32_t last_gc_sec_addr = 0;
+    fdb_err_t result;
 
     if (sector->check_ok && (sector->status.dirty == FDB_SECTOR_DIRTY_TRUE || sector->status.dirty == FDB_SECTOR_DIRTY_GC)) {
         uint8_t status_table[FDB_DIRTY_STATUS_TABLE_SIZE];
@@ -1197,7 +1209,12 @@ static bool do_gc(kv_sec_info_t sector, void *arg1, void *arg2)
          * again would fail on a flash which allows one program per unit */
         if (sector->status.dirty == FDB_SECTOR_DIRTY_TRUE) {
             /* change the sector status to GC */
-            _fdb_write_status((fdb_db_t)db, sector->addr + SECTOR_DIRTY_OFFSET, status_table, FDB_SECTOR_DIRTY_STATUS_NUM, FDB_SECTOR_DIRTY_GC, true);
+            result = _fdb_write_status((fdb_db_t)db, sector->addr + SECTOR_DIRTY_OFFSET, status_table, FDB_SECTOR_DIRTY_STATUS_NUM, FDB_SECTOR_DIRTY_GC, true);
+            if (result != FDB_NO_ERR) {
+                FDB_INFO("Error: Write the GC marker for sector 0x%08" PRIX32 " failed.\n", sector->addr);
+                gc->result = result;
+                return true;
+            }
         }
         /* search all KV */
         kv.addr.start = sector->addr + SECTOR_HDR_DATA_SIZE;
@@ -1205,14 +1222,22 @@ static bool do_gc(kv_sec_info_t sector, void *arg1, void *arg2)
             read_kv(db, &kv);
             if (kv.crc_is_ok && (kv.status == FDB_KV_WRITE || kv.status == FDB_KV_PRE_DELETE)) {
                 /* move the KV to new space */
-                if (move_kv(db, &kv) != FDB_NO_ERR) {
+                result = move_kv(db, &kv);
+                if (result != FDB_NO_ERR) {
                     FDB_INFO("Error: Moved the KV (%.*s) for GC failed.\n", kv.name_len, kv.name);
+                    gc->result = result;
+                    return true;
                 }
             } else {
                 FDB_DEBUG("KV (%.*s) is garbage NOT need move, collect it.\n", kv.name_len, kv.name);
             }
         } while ((kv.addr.start = get_next_kv_addr(db, sector, &kv)) != FAILED_ADDR);
-        format_sector(db, sector->addr, SECTOR_NOT_COMBINED);
+        result = format_sector(db, sector->addr, SECTOR_NOT_COMBINED);
+        if (result != FDB_NO_ERR) {
+            FDB_INFO("Error: Format the GC sector 0x%08" PRIX32 " failed.\n", sector->addr);
+            gc->result = result;
+            return true;
+        }
         last_gc_sec_addr = gc->last_gc_sec_addr;
         gc->last_gc_sec_addr = sector->addr;
         /* update oldest_addr for next GC sector format */
@@ -1229,12 +1254,13 @@ static bool do_gc(kv_sec_info_t sector, void *arg1, void *arg2)
     return false;
 }
 
-static void gc_collect_by_free_size(fdb_kvdb_t db, size_t free_size)
+static fdb_err_t gc_collect_by_free_size(fdb_kvdb_t db, size_t free_size)
 {
     struct kvdb_sec_info sector;
     size_t empty_sec_num = 0;
     /* an empty sector address */
     uint32_t empty_sec_addr = 0;
+    fdb_err_t result = FDB_NO_ERR;
 
     /* GC check the empty sector number */
     sector_iterator(db, &sector, FDB_SECTOR_STORE_EMPTY, &empty_sec_num, &empty_sec_addr, gc_check_cb, false);
@@ -1242,11 +1268,16 @@ static void gc_collect_by_free_size(fdb_kvdb_t db, size_t free_size)
     /* do GC collect */
     FDB_DEBUG("The remain empty sector is %" PRIu32 ", GC threshold is %" PRIdLEAST16 ".\n", (uint32_t)empty_sec_num, FDB_GC_EMPTY_SEC_THRESHOLD);
     if (empty_sec_num <= FDB_GC_EMPTY_SEC_THRESHOLD) {
-        struct gc_cb_args arg = { db, free_size, empty_sec_addr };
+        struct gc_cb_args arg = { db, free_size, empty_sec_addr, FDB_NO_ERR };
         sector_iterator(db, &sector, FDB_SECTOR_STORE_UNUSED, &arg, NULL, do_gc, false);
+        result = arg.result;
     }
 
-    db->gc_request = false;
+    if (result == FDB_NO_ERR) {
+        db->gc_request = false;
+    }
+
+    return result;
 }
 
 /*
@@ -1254,9 +1285,9 @@ static void gc_collect_by_free_size(fdb_kvdb_t db, size_t free_size)
  * 1. alloc an KV when the flash not has enough space
  * 2. write an KV then the flash not has enough space
  */
-static void gc_collect(fdb_kvdb_t db)
+static fdb_err_t gc_collect(fdb_kvdb_t db)
 {
-    gc_collect_by_free_size(db, db_max_size(db));
+    return gc_collect_by_free_size(db, db_max_size(db));
 }
 
 
@@ -1283,7 +1314,7 @@ static fdb_err_t create_kv_blob(fdb_kvdb_t db, kv_sec_info_t sector, const char 
         return FDB_SAVED_FULL;
     }
 
-    if (kv_addr != FAILED_ADDR || (kv_addr = new_kv(db, sector, kv_hdr.len)) != FAILED_ADDR) {
+    if (kv_addr != FAILED_ADDR || (kv_addr = new_kv(db, sector, kv_hdr.len, &result)) != FAILED_ADDR) {
         size_t align_remain;
         /* update the sector status */
         if (result == FDB_NO_ERR) {
@@ -1336,7 +1367,7 @@ static fdb_err_t create_kv_blob(fdb_kvdb_t db, kv_sec_info_t sector, const char 
             FDB_DEBUG("Trigger a GC check after created KV.\n");
             db->gc_request = true;
         }
-    } else {
+    } else if (result == FDB_NO_ERR) {
         result = FDB_SAVED_FULL;
     }
 
@@ -1374,14 +1405,15 @@ fdb_err_t fdb_kv_del(fdb_kvdb_t db, const char *key)
 static fdb_err_t set_kv(fdb_kvdb_t db, const char *key, const void *value_buf, size_t buf_len)
 {
     fdb_err_t result = FDB_NO_ERR;
+    fdb_err_t new_result = FDB_NO_ERR;
     bool kv_is_found = false;
 
     if (value_buf == NULL) {
         result = del_kv(db, key, NULL, true);
     } else {
         /* make sure the flash has enough space */
-        if (new_kv_ex(db, &db->cur_sector, strlen(key), buf_len) == FAILED_ADDR) {
-            return FDB_SAVED_FULL;
+        if (new_kv_ex(db, &db->cur_sector, strlen(key), buf_len, &new_result) == FAILED_ADDR) {
+            return new_result;
         }
         kv_is_found = find_kv(db, key, &db->cur_kv);
         /* prepare to delete the old KV */
@@ -1398,7 +1430,11 @@ static fdb_err_t set_kv(fdb_kvdb_t db, const char *key, const void *value_buf, s
         }
         /* process the GC after set KV */
         if (db->gc_request) {
-            gc_collect_by_free_size(db, KV_HDR_DATA_SIZE + FDB_WG_ALIGN(strlen(key)) + FDB_WG_ALIGN(buf_len));
+            fdb_err_t gc_result = gc_collect_by_free_size(db,
+                    KV_HDR_DATA_SIZE + FDB_WG_ALIGN(strlen(key)) + FDB_WG_ALIGN(buf_len));
+            if (result == FDB_NO_ERR) {
+                result = gc_result;
+            }
         }
     }
 
@@ -1671,7 +1707,7 @@ static bool check_and_recovery_gc_cb(kv_sec_info_t sector, void *arg1, void *arg
         /* make sure the GC request flag to true */
         db->gc_request = true;
         /* resume the GC operate */
-        gc_collect(db);
+        (void)gc_collect(db);
     }
 
     return false;
@@ -1743,7 +1779,7 @@ __retry:
     kv_iterator(db, &kv, db, NULL, check_and_recovery_kv_cb);
     if (db->gc_request) {
         if (recovery_pass++ < SECTOR_NUM) {
-            gc_collect(db);
+            (void)gc_collect(db);
             goto __retry;
         }
         FDB_INFO("Error: The recovery still needs a GC after %" PRIu32

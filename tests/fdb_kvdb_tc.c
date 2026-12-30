@@ -1726,6 +1726,197 @@ static void test_fdb_github_issue_454(void)
     uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
 }
 
+struct issue_453_kv
+{
+    const char *key;
+    uint8_t seed;
+};
+
+static const struct issue_453_kv issue_453_live_kvs[] = {
+    {"a00", 0xAA},
+    {"a01", 0xA1},
+    {"a02", 0xA2},
+    {"b00", 0xB0},
+    {"b01", 0xB1},
+    {"b02", 0xB2},
+    {"c01", 0xC1},
+    {"c02", 0xC2},
+};
+
+static void issue_453_value_fill(uint8_t *buf, size_t len, uint8_t seed)
+{
+    memset(buf, 0x5A, len);
+    buf[0] = seed;
+}
+
+static void issue_453_set(const char *key, uint8_t seed)
+{
+    static uint8_t value[TEST_KV_VALUE_LEN];
+    struct fdb_blob blob;
+
+    issue_453_value_fill(value, sizeof(value), seed);
+    uassert_int_equal(fdb_kv_set_blob(&test_kvdb, key,
+            fdb_blob_make(&blob, value, sizeof(value))), FDB_NO_ERR);
+}
+
+static void issue_453_check(const char *key, uint8_t seed)
+{
+    static uint8_t value[TEST_KV_VALUE_LEN], read_value[TEST_KV_VALUE_LEN];
+    struct fdb_blob blob;
+    size_t read_len;
+
+    issue_453_value_fill(value, sizeof(value), seed);
+    read_len = fdb_kv_get_blob(&test_kvdb, key,
+            fdb_blob_make(&blob, read_value, sizeof(read_value)));
+    if (read_len != sizeof(value) || blob.saved.len != sizeof(value)
+            || memcmp(read_value, value, sizeof(value)) != 0)
+    {
+        rt_kprintf("[issue453] key '%s' mismatch: read_len=%" PRIu32
+                " saved=%" PRIu32 " gran=%d\n", key, (uint32_t)read_len,
+                (uint32_t)blob.saved.len, (int)FDB_WRITE_GRAN);
+    }
+    uassert_int_equal(read_len, sizeof(value));
+    uassert_int_equal(blob.saved.len, sizeof(value));
+    uassert_buf_equal(read_value, value, sizeof(value));
+}
+
+static bool issue_453_live_record(const uint8_t *sec, uint32_t sec_size,
+        const char *name)
+{
+    struct tkit_rec rec;
+    char found[FDB_KV_NAME_MAX + 1];
+    uint32_t addr = TKIT_SEC_HDR_SIZE;
+
+    for (;;)
+    {
+        uint32_t next = tkit_rec_decode(sec, sec_size, addr, &rec);
+
+        if (next == TKIT_NONE)
+        {
+            break;
+        }
+        if ((rec.status == FDB_KV_WRITE || rec.status == FDB_KV_PRE_DELETE)
+                && tkit_rec_name(sec, sec_size, &rec, found, sizeof(found))
+                && rt_strcmp(found, name) == 0)
+        {
+            return true;
+        }
+        addr = next;
+    }
+
+    return false;
+}
+
+/* A failed GC move must preserve the source sector and report the write error. */
+static void test_fdb_github_issue_453(void)
+{
+    static uint8_t sec_buf[TEST_KVDB_SECTOR_SIZE];
+    static uint8_t value[TEST_KV_VALUE_LEN];
+    const uint32_t sec_size = TEST_KVDB_SECTOR_SIZE;
+    struct fdb_blob blob;
+    struct tkit_sec sec;
+    uint32_t source = TKIT_NONE, dest = TKIT_NONE;
+    size_t i, using = 0, dirty = 0;
+    bool faulted, not_format;
+    fdb_err_t result;
+
+    uassert_int_equal(fdb_kvdb_deinit(&test_kvdb), FDB_NO_ERR);
+    test_fdb_kvdb_init();
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+    uassert_int_equal(test_kvdb.parent.max_size,
+            TEST_KVDB_SECTOR_SIZE * TEST_KVDB_SECTOR_NUM);
+
+    issue_453_set("a00", 0xA0);
+    issue_453_set("a01", 0xA1);
+    issue_453_set("a02", 0xA2);
+    issue_453_set("b00", 0xB0);
+    issue_453_set("b01", 0xB1);
+    issue_453_set("b02", 0xB2);
+    /* rewrite a00 in sector 2: sector 0 turns dirty with live a01 and a02 */
+    issue_453_set("a00", 0xAA);
+    issue_453_set("c01", 0xC1);
+    issue_453_set("c02", 0xC2);
+
+    for (i = 0; i < TEST_KVDB_SECTOR_NUM; i++)
+    {
+        uint32_t addr = (uint32_t)(i * sec_size);
+
+        uassert_int_equal(tkit_read((fdb_db_t)&test_kvdb, addr, sec_buf,
+                sizeof(sec_buf)), FDB_NO_ERR);
+        tkit_sec_decode(sec_buf, &sec);
+        uassert_true(sec.hdr_ok);
+        if (sec.store == FDB_SECTOR_STORE_EMPTY)
+        {
+            uassert_int_equal(dest, TKIT_NONE);
+            dest = addr;
+        }
+        else
+        {
+            uassert_int_equal(sec.store, FDB_SECTOR_STORE_USING);
+            using++;
+            if (sec.dirty == FDB_SECTOR_DIRTY_TRUE)
+            {
+                source = addr;
+                dirty++;
+            }
+            else
+            {
+                uassert_int_equal(sec.dirty, FDB_SECTOR_DIRTY_FALSE);
+            }
+        }
+    }
+    uassert_int_equal(using, TEST_KVDB_SECTOR_NUM - 1);
+    uassert_int_equal(dirty, 1);
+    uassert_int_not_equal(source, TKIT_NONE);
+    uassert_int_not_equal(dest, TKIT_NONE);
+
+    /* the relocation write into the empty GC destination fails */
+    faulted = tkit_fault_write_set((fdb_db_t)&test_kvdb,
+            dest + _TKV_SEC_HDR_SZ, sec_size - _TKV_SEC_HDR_SZ);
+    issue_453_value_fill(value, sizeof(value), 0xD0);
+    result = fdb_kv_set_blob(&test_kvdb, "d00",
+            fdb_blob_make(&blob, value, sizeof(value)));
+
+    if (faulted)
+    {
+        uassert_int_equal(tkit_read((fdb_db_t)&test_kvdb, source, sec_buf,
+                sizeof(sec_buf)), FDB_NO_ERR);
+        tkit_sec_decode(sec_buf, &sec);
+        uassert_true(sec.hdr_ok);
+        uassert_int_equal(sec.store, FDB_SECTOR_STORE_USING);
+        uassert_int_equal(sec.dirty, FDB_SECTOR_DIRTY_GC);
+        uassert_true(issue_453_live_record(sec_buf, sizeof(sec_buf), "a01"));
+        uassert_true(issue_453_live_record(sec_buf, sizeof(sec_buf), "a02"));
+        uassert_int_equal(result, FDB_WRITE_ERR);
+    }
+    else
+    {
+        uassert_int_equal(result, FDB_NO_ERR);
+    }
+
+    tkit_fault_clear();
+    uassert_int_equal(fdb_kvdb_deinit(&test_kvdb), FDB_NO_ERR);
+    not_format = true;
+    fdb_kvdb_control(&test_kvdb, FDB_KVDB_CTRL_SET_NOT_FORMAT, &not_format);
+    uassert_int_equal(fdb_kvdb_init(&test_kvdb, TEST_KVDB_NAME,
+            TEST_TS_PART_NAME, NULL, NULL), FDB_NO_ERR);
+
+    for (i = 0; i < FDB_ARRAY_SIZE(issue_453_live_kvs); i++)
+    {
+        issue_453_check(issue_453_live_kvs[i].key, issue_453_live_kvs[i].seed);
+    }
+    if (!faulted)
+    {
+        issue_453_check("d00", 0xD0);
+    }
+
+    uassert_int_equal(fdb_kvdb_deinit(&test_kvdb), FDB_NO_ERR);
+    not_format = false;
+    fdb_kvdb_control(&test_kvdb, FDB_KVDB_CTRL_SET_NOT_FORMAT, &not_format);
+    test_fdb_kvdb_init();
+    uassert_int_equal(fdb_kv_set_default(&test_kvdb), FDB_NO_ERR);
+}
+
 static rt_err_t utest_tc_init(void)
 {
     tkit_storage_init(&test_kvdb_storage, TEST_TS_PART_NAME, TEST_KVDB_SECTOR_SIZE,
@@ -1769,6 +1960,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_441);
     UTEST_UNIT_RUN(test_fdb_github_issue_458);
     UTEST_UNIT_RUN(test_fdb_github_issue_454);
+    UTEST_UNIT_RUN(test_fdb_github_issue_453);
 #ifdef FDB_KV_USING_CACHE
     UTEST_UNIT_RUN(test_fdb_github_issue_59_max_key);
     UTEST_UNIT_RUN(test_fdb_github_issue_59_cached_name_read_error);
