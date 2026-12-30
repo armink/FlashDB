@@ -521,6 +521,14 @@ void tkit_storage_done(void)
 
 #if FDB_TEST_USING_FILE_MODE
 
+bool tkit_fault_write_set(fdb_db_t db, uint32_t addr, size_t size)
+{
+    (void)db;
+    (void)addr;
+    (void)size;
+    return false;
+}
+
 bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr)
 {
     uint32_t sec = FDB_ALIGN_DOWN(addr, db->sec_size);
@@ -608,6 +616,23 @@ bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr)
 #else
     (void)db;
     (void)addr;
+    return false;
+#endif
+}
+
+bool tkit_fault_write_set(fdb_db_t db, uint32_t addr, size_t size)
+{
+#if defined(FDB_TEST_USING_FLASH_SIM)
+    if (db->storage.part == NULL || size == 0) {
+        return false;
+    }
+    flash_sim_fault_set(FLASH_SIM_FAULT_WRITE,
+                        db->storage.part->offset + (long)addr, size);
+    return true;
+#else
+    (void)db;
+    (void)addr;
+    (void)size;
     return false;
 #endif
 }

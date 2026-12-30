@@ -331,7 +331,16 @@ void tkit_storage_done(void);
  */
 bool tkit_fault_read_cut(fdb_db_t db, uint32_t addr);
 
-/** undo the fault of tkit_fault_read_cut() and forget the saved state */
+/**
+ * Fail every program request which overlaps [addr, addr + size) inside @p db
+ * with FDB_WRITE_ERR, until tkit_fault_clear() is called. Reads and erases are
+ * untouched.
+ *
+ * @return false when the backend cannot inject a write fault
+ */
+bool tkit_fault_write_set(fdb_db_t db, uint32_t addr, size_t size);
+
+/** undo the read cut or write fault and forget the saved state */
 void tkit_fault_clear(void);
 
 /**
