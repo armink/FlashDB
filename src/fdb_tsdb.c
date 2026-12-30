@@ -242,14 +242,21 @@ static uint32_t get_last_sector_addr(fdb_tsdb_t db, tsdb_sec_info_t pre_sec, uin
 static fdb_err_t read_sector_info(fdb_tsdb_t db, uint32_t addr, tsdb_sec_info_t sector, bool traversal)
 {
     fdb_err_t result = FDB_NO_ERR;
-    struct sector_hdr_data sec_hdr;
+    struct sector_hdr_data sec_hdr = {0};
 
     FDB_ASSERT(sector);
 
-    /* read sector header raw data */
-    _fdb_flash_read((fdb_db_t)db, addr, (uint32_t *)&sec_hdr, sizeof(struct sector_hdr_data));
-
     sector->addr = addr;
+    sector->check_ok = false;
+    sector->status = FDB_SECTOR_STORE_UNUSED;
+
+    /* read sector header raw data */
+    if (_fdb_flash_read((fdb_db_t)db, addr, (uint32_t *)&sec_hdr, sizeof(struct sector_hdr_data)) != FDB_NO_ERR) {
+        sector->check_ok = false;
+        sector->magic = 0;
+        return FDB_READ_ERR;
+    }
+
     memcpy(&sector->magic, sec_hdr.magic, sizeof(uint32_t));
 
     /* check magic word */
