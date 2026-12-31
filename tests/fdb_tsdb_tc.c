@@ -799,6 +799,159 @@ static void test_fdb_github_issue_448(void)
     uassert_int_equal(fdb_tsdb_deinit(&issue_448_tsdb), FDB_NO_ERR);
 }
 
+/*
+ * A failed sector format during rollover must fail fdb_tsl_append().
+ *
+ * When the current sector is full enough, update_sec_status() calls
+ * format_sector() for the next (non-empty) sector. The erase can succeed while
+ * programming the new sector header fails. tkit_fault_write_set() fails only
+ * the header range, so the remaining writes of write_tsl() can still succeed.
+ * The append must report the format error, not success.
+ */
+#define TEST_TS_ROLLOVER_FMT_NAME  "fmtroll"
+#define TEST_TS_ROLLOVER_FMT_DIR   "fmtroll"
+#define TEST_TS_ROLLOVER_FMT_BLOB  128
+
+static struct fdb_tsdb test_rollover_fmt_tsdb;
+static struct tkit_storage test_rollover_fmt_storage;
+
+static void test_fdb_github_issue_464_roll(void)
+{
+    uint32_t sec_size = TEST_SECTOR_SIZE, db_size = sec_size * 2;
+    uint32_t target = TKIT_NONE, sector, full = 0;
+    size_t per_sector, total, i;
+    uint8_t payload[TEST_TS_ROLLOVER_FMT_BLOB];
+    uint8_t header[TKIT_TSL_SEC_HDR_SIZE];
+    struct tkit_tsl_sec info;
+    struct fdb_blob blob;
+    fdb_err_t result;
+    bool faulted;
+
+    memset(payload, 0xA5, sizeof(payload));
+    memset(&test_rollover_fmt_tsdb, 0, sizeof(test_rollover_fmt_tsdb));
+    tkit_storage_init(&test_rollover_fmt_storage, TEST_TS_ROLLOVER_FMT_DIR,
+            sec_size, db_size);
+    uassert_true(tkit_storage_format(&test_rollover_fmt_storage));
+    tkit_storage_apply(&test_rollover_fmt_storage,
+            (fdb_db_t)&test_rollover_fmt_tsdb);
+    uassert_int_equal(fdb_tsdb_init(&test_rollover_fmt_tsdb,
+            TEST_TS_ROLLOVER_FMT_NAME, TEST_TS_ROLLOVER_FMT_DIR, get_time,
+            TEST_TS_ROLLOVER_FMT_BLOB, NULL), FDB_NO_ERR);
+
+    total = fdb_tsl_max_blob_count(&test_rollover_fmt_tsdb);
+    uassert_int_equal(total % 2, 0);
+    per_sector = total / 2;
+    uassert_true(per_sector > 0);
+
+    /* Fill both sectors. The next append must roll over into the non-empty
+     * sector and call format_sector() on it. */
+    for (i = 0; i < 2 * per_sector; i++)
+    {
+        result = fdb_tsl_append_with_ts(&test_rollover_fmt_tsdb,
+                fdb_blob_make(&blob, payload, sizeof(payload)),
+                (fdb_time_t)(i + 1));
+        uassert_int_equal(result, FDB_NO_ERR);
+    }
+
+    for (sector = 0; sector < 2; sector++)
+    {
+        uassert_int_equal(tkit_read((fdb_db_t)&test_rollover_fmt_tsdb,
+                sector * sec_size, header, sizeof(header)), FDB_NO_ERR);
+        tkit_tsl_sec_decode(header, 0, &info);
+        uassert_true(info.hdr_ok);
+        if (info.store == FDB_SECTOR_STORE_FULL)
+        {
+            target = sector * sec_size;
+            full++;
+        }
+    }
+    uassert_int_equal(full, 1);
+    uassert_int_not_equal(target, TKIT_NONE);
+
+    /* Only the target sector header fails; the erase and the index/log data
+     * writes outside the header range still work. */
+    faulted = tkit_fault_write_set((fdb_db_t)&test_rollover_fmt_tsdb,
+            target, TKIT_TSL_SEC_HDR_SIZE);
+    result = fdb_tsl_append_with_ts(&test_rollover_fmt_tsdb,
+            fdb_blob_make(&blob, payload, sizeof(payload)),
+            (fdb_time_t)(2 * per_sector + 1));
+    tkit_fault_clear();
+
+    if (faulted)
+    {
+        uassert_int_equal(result, FDB_WRITE_ERR);
+    }
+    else
+    {
+        /* File mode does not expose program-fault injection. */
+        uassert_int_equal(result, FDB_NO_ERR);
+    }
+
+    uassert_int_equal(fdb_tsdb_deinit(&test_rollover_fmt_tsdb), FDB_NO_ERR);
+    tkit_storage_done();
+}
+
+/*
+ * If init has to repair invalid sector headers, a failed format_sector() must
+ * fail fdb_tsdb_init(). Here sector 0 erase succeeds but its header program
+ * fails; sector 1 is formatted normally. The init must not report success.
+ */
+#define TEST_TS_INIT_FMT_NAME  "fmtinit"
+#define TEST_TS_INIT_FMT_DIR   "fmtinit"
+#define TEST_TS_INIT_FMT_BLOB  64
+
+static struct fdb_tsdb test_init_fmt_tsdb;
+static struct tkit_storage test_init_fmt_storage;
+
+static void test_fdb_github_issue_464_init(void)
+{
+    uint32_t sec_size = TEST_SECTOR_SIZE, db_size = sec_size * 2;
+    fdb_err_t result;
+    bool not_format = true;
+    bool faulted;
+
+    memset(&test_init_fmt_tsdb, 0, sizeof(test_init_fmt_tsdb));
+    tkit_storage_init(&test_init_fmt_storage, TEST_TS_INIT_FMT_DIR,
+            sec_size, db_size);
+    uassert_true(tkit_storage_format(&test_init_fmt_storage));
+    tkit_storage_apply(&test_init_fmt_storage,
+            (fdb_db_t)&test_init_fmt_tsdb);
+
+    /* First init (format disabled) binds the FAL partition to the database and
+     * must fail because the freshly erased storage has invalid headers. */
+    fdb_tsdb_control(&test_init_fmt_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT,
+            &not_format);
+    uassert_int_equal(fdb_tsdb_init(&test_init_fmt_tsdb,
+            TEST_TS_INIT_FMT_NAME, TEST_TS_INIT_FMT_DIR, get_time,
+            TEST_TS_INIT_FMT_BLOB, NULL), FDB_READ_ERR);
+
+    not_format = false;
+    fdb_tsdb_control(&test_init_fmt_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT,
+            &not_format);
+    faulted = tkit_fault_write_set((fdb_db_t)&test_init_fmt_tsdb, 0,
+            TKIT_TSL_SEC_HDR_SIZE);
+    if (!faulted)
+    {
+        /* File mode does not expose program-fault injection. */
+        tkit_storage_done();
+        return;
+    }
+
+    /* A freshly erased storage has invalid headers, so init must format both
+     * sectors; sector 0 cannot program its header while the fault is active. */
+    result = fdb_tsdb_init(&test_init_fmt_tsdb, TEST_TS_INIT_FMT_NAME,
+            TEST_TS_INIT_FMT_DIR, get_time, TEST_TS_INIT_FMT_BLOB, NULL);
+    tkit_fault_clear();
+
+    uassert_int_equal(result, FDB_WRITE_ERR);
+    uassert_true(!test_init_fmt_tsdb.parent.init_ok);
+    if (test_init_fmt_tsdb.parent.init_ok)
+    {
+        (void)fdb_tsdb_deinit(&test_init_fmt_tsdb);
+    }
+    tkit_storage_done();
+}
+
 static void testcase(void)
 {
     UTEST_UNIT_RUN(test_fdb_tsdb_init_ex);
@@ -816,6 +969,8 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_457);
     UTEST_UNIT_RUN(test_fdb_github_issue_291);
     UTEST_UNIT_RUN(test_fdb_github_issue_448);
+    UTEST_UNIT_RUN(test_fdb_github_issue_464_roll);
+    UTEST_UNIT_RUN(test_fdb_github_issue_464_init);
 }
 
 UTEST_TC_EXPORT(testcase, "packages.system.flashdb.tsdb", utest_tc_init, utest_tc_cleanup, 180);

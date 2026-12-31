@@ -23,3 +23,5 @@
 max-name-length|fix(kvdb): keep a full length key readable after a reboot|packages.system.flashdb.kvdb.guarantee|test_gua_max_name
 recovery-retry|fix(kvdb): bound the recovery retry of a damaged database|packages.system.flashdb.kvdb.guarantee|test_gua_recovery
 init-failure-fd|fix(fdb): close the file handles of an init that failed|packages.system.flashdb.tsdb.guarantee|test_gua_tsl_init_fail
+tsdb-rollover-format|fix(tsdb): propagate rollover format errors|packages.system.flashdb.tsdb|test_fdb_github_issue_464_roll
+tsdb-init-format|fix(tsdb): propagate init repair format errors|packages.system.flashdb.tsdb|test_fdb_github_issue_464_init

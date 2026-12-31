@@ -425,16 +425,25 @@ static fdb_err_t update_sec_status(fdb_tsdb_t db, tsdb_sec_info_t sector, fdb_bl
             /* not rollover */
             return FDB_SAVED_FULL;
         }
-        read_sector_info(db, new_sec_addr, &db->cur_sec, false);
+        result = read_sector_info(db, new_sec_addr, &db->cur_sec, false);
+        if (result != FDB_NO_ERR) {
+            return result;
+        }
         if (sector->status != FDB_SECTOR_STORE_EMPTY) {
             /* calculate the oldest sector address */
+            result = format_sector(db, new_sec_addr);
+            if (result != FDB_NO_ERR) {
+                return result;
+            }
+            result = read_sector_info(db, new_sec_addr, &db->cur_sec, false);
+            if (result != FDB_NO_ERR) {
+                return result;
+            }
             if (new_sec_addr + db_sec_size(db) < db_max_size(db)) {
                 db_oldest_addr(db) = new_sec_addr + db_sec_size(db);
             } else {
                 db_oldest_addr(db) = 0;
             }
-            format_sector(db, new_sec_addr);
-            read_sector_info(db, new_sec_addr, &db->cur_sec, false);
         }
     } else if (sector->status == FDB_SECTOR_STORE_FULL) {
         /* database full */
@@ -900,8 +909,8 @@ static bool check_sec_hdr_cb(tsdb_sec_info_t sector, void *arg1, void *arg2)
 }
 static bool format_all_cb(tsdb_sec_info_t sector, void *arg1, void *arg2)
 {
-    (void)arg2;
     fdb_tsdb_t db = arg1;
+    fdb_err_t *result = arg2;
 
     /* A valid EMPTY sector needs no erase. Keep formatting everything while the
      * database is not initialized yet: that is the init repair path, where the
@@ -910,24 +919,35 @@ static bool format_all_cb(tsdb_sec_info_t sector, void *arg1, void *arg2)
         return false;
     }
 
-    format_sector(db, sector->addr);
+    *result = format_sector(db, sector->addr);
+    if (*result != FDB_NO_ERR) {
+        return true;
+    }
 
     return false;
 }
 
-static void tsl_format_all(fdb_tsdb_t db)
+static fdb_err_t tsl_format_all(fdb_tsdb_t db)
 {
+    fdb_err_t result = FDB_NO_ERR;
     struct tsdb_sec_info sector;
 
     sector.addr = 0;
-    sector_iterator(db, &sector, FDB_SECTOR_STORE_UNUSED, db, NULL, format_all_cb, false);
+    sector_iterator(db, &sector, FDB_SECTOR_STORE_UNUSED, db, &result, format_all_cb, false);
+    if (result != FDB_NO_ERR) {
+        return result;
+    }
     db_oldest_addr(db) = 0;
     db->cur_sec.addr = 0;
     db->last_time = 0;
     /* read the current using sector info */
-    read_sector_info(db, db->cur_sec.addr, &db->cur_sec, false);
+    result = read_sector_info(db, db->cur_sec.addr, &db->cur_sec, false);
+    if (result != FDB_NO_ERR) {
+        return result;
+    }
 
     FDB_INFO("All sector format finished.\n");
+    return result;
 }
 
 /**
@@ -940,7 +960,7 @@ static void tsl_format_all(fdb_tsdb_t db)
 void fdb_tsl_clean(fdb_tsdb_t db)
 {
     db_lock(db);
-    tsl_format_all(db);
+    (void)tsl_format_all(db);
     db_unlock(db);
 }
 
@@ -1066,7 +1086,11 @@ fdb_err_t fdb_tsdb_init(fdb_tsdb_t db, const char *name, const char *path, fdb_g
 			db_unlock(db);
             goto __exit;
         } else {
-            tsl_format_all(db);
+            result = tsl_format_all(db);
+            if (result != FDB_NO_ERR) {
+                db_unlock(db);
+                goto __exit;
+            }
         }
     } else {
         uint32_t latest_addr;
