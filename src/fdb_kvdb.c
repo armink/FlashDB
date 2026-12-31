@@ -526,8 +526,9 @@ static fdb_err_t read_sector_info(fdb_kvdb_t db, uint32_t addr, kv_sec_info_t se
                         break;
                     }
                 }
-                sector->empty_kv += kv_obj.len;
-                sector->remain -= kv_obj.len;
+                /* Not the sum of the lengths: there is a gap where power interrupted a write. */
+                sector->empty_kv = kv_obj.addr.start + kv_obj.len;
+                sector->remain = db_sec_size(db) - (sector->empty_kv - sector->addr);
             } while ((kv_obj.addr.start = get_next_kv_addr(db, sector, &kv_obj)) != FAILED_ADDR);
             /* check the empty KV address by read continue 0xFF on flash  */
             {
