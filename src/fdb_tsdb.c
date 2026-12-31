@@ -425,16 +425,25 @@ static fdb_err_t update_sec_status(fdb_tsdb_t db, tsdb_sec_info_t sector, fdb_bl
             /* not rollover */
             return FDB_SAVED_FULL;
         }
-        read_sector_info(db, new_sec_addr, &db->cur_sec, false);
+        result = read_sector_info(db, new_sec_addr, &db->cur_sec, false);
+        if (result != FDB_NO_ERR) {
+            return result;
+        }
         if (sector->status != FDB_SECTOR_STORE_EMPTY) {
             /* calculate the oldest sector address */
+            result = format_sector(db, new_sec_addr);
+            if (result != FDB_NO_ERR) {
+                return result;
+            }
+            result = read_sector_info(db, new_sec_addr, &db->cur_sec, false);
+            if (result != FDB_NO_ERR) {
+                return result;
+            }
             if (new_sec_addr + db_sec_size(db) < db_max_size(db)) {
                 db_oldest_addr(db) = new_sec_addr + db_sec_size(db);
             } else {
                 db_oldest_addr(db) = 0;
             }
-            format_sector(db, new_sec_addr);
-            read_sector_info(db, new_sec_addr, &db->cur_sec, false);
         }
     } else if (sector->status == FDB_SECTOR_STORE_FULL) {
         /* database full */
