@@ -691,13 +691,92 @@ static void test_fdb_github_issue_291(void)
     fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_SET_ROLLOVER, &rollover);
     uassert_true(fdb_tsl_append(&issue_291_tsdb, fdb_blob_make(&blob, payload, sizeof(payload))) == FDB_SAVED_FULL);
     uassert_true(fdb_tsl_query_count(&issue_291_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == written);
-    /*
-     * Appending with rollover enabled is not covered here: update_sec_status()
-     * still short-circuits on a FULL current sector, which is a separate issue
-     * from the invalid cur_sector this fix addresses.
-     */
+    /* Enabling rollover on the full database is covered by issue #451. */
 
     uassert_true(fdb_tsdb_deinit(&issue_291_tsdb) == FDB_NO_ERR);
+}
+
+/* Issue #451: restart logging on a full database, with or without a reboot. */
+#define TEST_TS451_DIR "fdb_ts451"
+#define TEST_TS451_BLOB_SIZE 256
+
+static struct tkit_storage issue_451_storage;
+
+static fdb_err_t issue_451_open(bool not_format)
+{
+    memset(&test_tsdb, 0, sizeof(test_tsdb));
+    tkit_storage_apply(&issue_451_storage, (fdb_db_t)&test_tsdb);
+    fdb_tsdb_control(&test_tsdb, FDB_TSDB_CTRL_SET_NOT_FORMAT, &not_format);
+    return fdb_tsdb_init(&test_tsdb, TEST_TS451_DIR, TEST_TS451_DIR, get_time, TEST_TS451_BLOB_SIZE, NULL);
+}
+
+static bool issue_451_check_cb(fdb_tsl_t tsl, void *arg)
+{
+    fdb_time_t *expected = arg;
+    struct fdb_blob blob;
+    uint8_t data[TEST_TS451_BLOB_SIZE];
+
+    uassert_true(tsl->status == FDB_TSL_WRITE);
+    uassert_true(tsl->time == *expected);
+    uassert_true(fdb_blob_read((fdb_db_t)&test_tsdb,
+            fdb_tsl_to_blob(tsl, fdb_blob_make(&blob, data, sizeof(data)))) == sizeof(data));
+    uassert_true(data[0] == *expected && data[sizeof(data) - 1] == *expected);
+    (*expected)++;
+    return false;
+}
+
+static void test_fdb_github_issue_451(void)
+{
+    struct fdb_blob blob;
+    uint8_t payload[TEST_TS451_BLOB_SIZE];
+    fdb_time_t next, expected, last;
+    fdb_err_t result;
+    bool rollover;
+    int reboot, pass;
+
+    tkit_storage_init(&issue_451_storage, TEST_TS451_DIR, TEST_SECTOR_SIZE, 2 * TEST_SECTOR_SIZE);
+    for (reboot = 0; reboot <= 1; reboot++) {
+        uassert_true(tkit_storage_format(&issue_451_storage));
+        uassert_true(issue_451_open(false) == FDB_NO_ERR);
+        rollover = false;
+        fdb_tsdb_control(&test_tsdb, FDB_TSDB_CTRL_SET_ROLLOVER, &rollover);
+        fdb_blob_make(&blob, payload, sizeof(payload));
+        for (next = 1; next <= 2 * TEST_SECTOR_SIZE / sizeof(payload) + 1; next++) {
+            memset(payload, next, sizeof(payload));
+            result = fdb_tsl_append_with_ts(&test_tsdb, &blob, next);
+            if (result != FDB_NO_ERR) {
+                break;
+            }
+        }
+        uassert_true(result == FDB_SAVED_FULL);
+        uassert_true(next > 1 && (next - 1) % 2 == 0);
+
+        if (reboot) {
+            uassert_true(fdb_tsdb_deinit(&test_tsdb) == FDB_NO_ERR);
+            uassert_true(issue_451_open(true) == FDB_NO_ERR);
+        }
+        rollover = true;
+        fdb_tsdb_control(&test_tsdb, FDB_TSDB_CTRL_SET_ROLLOVER, &rollover);
+        result = fdb_tsl_append_with_ts(&test_tsdb, &blob, next);
+        uassert_true(result == FDB_NO_ERR);
+        if (result != FDB_NO_ERR) {
+            fdb_tsdb_deinit(&test_tsdb);
+            continue;
+        }
+        for (pass = 0; pass < 2; pass++) {
+            if (pass) {
+                uassert_true(fdb_tsdb_deinit(&test_tsdb) == FDB_NO_ERR);
+                uassert_true(issue_451_open(true) == FDB_NO_ERR);
+            }
+            /* Equal-sized records filled two sectors. Only the first half should be gone. */
+            expected = (next - 1) / 2 + 1;
+            fdb_tsl_iter(&test_tsdb, issue_451_check_cb, &expected);
+            uassert_true(expected == next + 1);
+            fdb_tsdb_control(&test_tsdb, FDB_TSDB_CTRL_GET_LAST_TIME, &last);
+            uassert_true(last == next);
+        }
+        uassert_true(fdb_tsdb_deinit(&test_tsdb) == FDB_NO_ERR);
+    }
 }
 
 /*
@@ -815,6 +894,7 @@ static void testcase(void)
     UTEST_UNIT_RUN(test_fdb_github_issue_249);
     UTEST_UNIT_RUN(test_fdb_github_issue_457);
     UTEST_UNIT_RUN(test_fdb_github_issue_291);
+    UTEST_UNIT_RUN(test_fdb_github_issue_451);
     UTEST_UNIT_RUN(test_fdb_github_issue_448);
 }
 
