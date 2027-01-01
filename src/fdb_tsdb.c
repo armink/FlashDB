@@ -383,62 +383,92 @@ static fdb_err_t write_tsl(fdb_tsdb_t db, fdb_blob_t blob, fdb_time_t time)
     return result;
 }
 
-static fdb_err_t update_sec_status(fdb_tsdb_t db, tsdb_sec_info_t sector, fdb_blob_t blob, fdb_time_t cur_time)
+static fdb_err_t advance_sector(fdb_tsdb_t db, tsdb_sec_info_t sector)
+{
+    struct tsdb_sec_info next = {0};
+    uint32_t addr = get_next_sector_addr(db, sector, 0);
+    fdb_err_t result;
+
+    if (addr == 0 && !db->rollover) {
+        return FDB_SAVED_FULL;
+    }
+    /* Keep the current sector intact until its successor is ready. */
+    result = read_sector_info(db, addr, &next, false);
+    if (result != FDB_NO_ERR) {
+        return result;
+    }
+    if (next.status != FDB_SECTOR_STORE_EMPTY) {
+        if (!db->rollover) {
+            return FDB_SAVED_FULL;
+        }
+        result = format_sector(db, addr);
+        if (result != FDB_NO_ERR) {
+            return result;
+        }
+        db_oldest_addr(db) = get_next_sector_addr(db, &next, 0);
+        result = read_sector_info(db, addr, &next, false);
+        if (result != FDB_NO_ERR) {
+            return result;
+        }
+    }
+    *sector = next;
+    return FDB_NO_ERR;
+}
+
+/* Mark the sector as full. Its buffers stay out of update_sec_status(), where they would sit on the stack under advance_sector(). */
+static fdb_err_t close_sector(fdb_tsdb_t db, tsdb_sec_info_t sector)
 {
     fdb_err_t result = FDB_NO_ERR;
     uint8_t status[FDB_STORE_STATUS_TABLE_SIZE];
     uint8_t time[TSL_TIME_ALIGN_SIZE];
     uint8_t index[TSL_UINT32_ALIGN_SIZE];
+    uint8_t end_status[TSL_STATUS_TABLE_SIZE];
+    uint32_t end_index_temp = sector->empty_idx - LOG_IDX_DATA_SIZE, cur_sec_addr = sector->addr;
+
+    memset(index, FDB_BYTE_ERASED, TSL_UINT32_ALIGN_SIZE);
+    memcpy(index, &end_index_temp, sizeof(uint32_t));
+
+    memset(time, FDB_BYTE_ERASED, TSL_TIME_ALIGN_SIZE);
+    memcpy(time, &db->last_time, sizeof(fdb_time_t));
+
+    /* save the end node index and timestamp */
+    if (sector->end_info_stat[0] == FDB_TSL_UNUSED) {
+        _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END0_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_PRE_WRITE, false);
+        FLASH_WRITE(db, cur_sec_addr + SECTOR_END0_TIME_OFFSET, time, TSL_TIME_ALIGN_SIZE, false);
+        FLASH_WRITE(db, cur_sec_addr + SECTOR_END0_IDX_OFFSET, index, TSL_UINT32_ALIGN_SIZE, false);
+        _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END0_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_WRITE, true);
+    } else if (sector->end_info_stat[1] == FDB_TSL_UNUSED) {
+        _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END1_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_PRE_WRITE, false);
+        FLASH_WRITE(db, cur_sec_addr + SECTOR_END1_TIME_OFFSET, time, TSL_TIME_ALIGN_SIZE, false);
+        FLASH_WRITE(db, cur_sec_addr + SECTOR_END1_IDX_OFFSET, index, TSL_UINT32_ALIGN_SIZE, false);
+        _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END1_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_WRITE, true);
+    }
+    /* change current sector to full */
+    _FDB_WRITE_STATUS(db, cur_sec_addr, status, FDB_SECTOR_STORE_STATUS_NUM, FDB_SECTOR_STORE_FULL, true);
+    sector->status = FDB_SECTOR_STORE_FULL;
+
+    return result;
+}
+
+static fdb_err_t update_sec_status(fdb_tsdb_t db, tsdb_sec_info_t sector, fdb_blob_t blob, fdb_time_t cur_time)
+{
+    fdb_err_t result = FDB_NO_ERR;
+    uint8_t status[FDB_STORE_STATUS_TABLE_SIZE];
+    uint8_t time[TSL_TIME_ALIGN_SIZE];
 
     if (sector->status == FDB_SECTOR_STORE_USING && sector->remain < LOG_IDX_DATA_SIZE + FDB_WG_ALIGN(blob->size)) {
-        uint8_t end_status[TSL_STATUS_TABLE_SIZE];
-        uint32_t end_index_temp = sector->empty_idx - LOG_IDX_DATA_SIZE, new_sec_addr, cur_sec_addr = sector->addr;
+        result = close_sector(db, sector);
+        if (result != FDB_NO_ERR) {
+            return result;
+        }
+    }
 
-        memset(index, FDB_BYTE_ERASED, TSL_UINT32_ALIGN_SIZE);
-        memcpy(index, &end_index_temp, sizeof(uint32_t));
-
-        memset(time, FDB_BYTE_ERASED, TSL_TIME_ALIGN_SIZE);
-        memcpy(time, &db->last_time, sizeof(fdb_time_t));
-
-        /* save the end node index and timestamp */
-        if (sector->end_info_stat[0] == FDB_TSL_UNUSED) {
-            _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END0_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_PRE_WRITE, false);
-            FLASH_WRITE(db, cur_sec_addr + SECTOR_END0_TIME_OFFSET, time, TSL_TIME_ALIGN_SIZE, false);
-            FLASH_WRITE(db, cur_sec_addr + SECTOR_END0_IDX_OFFSET, index, TSL_UINT32_ALIGN_SIZE, false);
-            _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END0_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_WRITE, true);
-        } else if (sector->end_info_stat[1] == FDB_TSL_UNUSED) {
-            _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END1_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_PRE_WRITE, false);
-            FLASH_WRITE(db, cur_sec_addr + SECTOR_END1_TIME_OFFSET, time, TSL_TIME_ALIGN_SIZE, false);
-            FLASH_WRITE(db, cur_sec_addr + SECTOR_END1_IDX_OFFSET, index, TSL_UINT32_ALIGN_SIZE, false);
-            _FDB_WRITE_STATUS(db, cur_sec_addr + SECTOR_END1_STATUS_OFFSET, end_status, FDB_TSL_STATUS_NUM, FDB_TSL_WRITE, true);
+    /* A previous append may have closed the last sector with rollover disabled. */
+    if (sector->status == FDB_SECTOR_STORE_FULL) {
+        result = advance_sector(db, sector);
+        if (result != FDB_NO_ERR) {
+            return result;
         }
-        /* change current sector to full */
-        _FDB_WRITE_STATUS(db, cur_sec_addr, status, FDB_SECTOR_STORE_STATUS_NUM, FDB_SECTOR_STORE_FULL, true);
-        sector->status = FDB_SECTOR_STORE_FULL;
-        /* calculate next sector address */
-        if (sector->addr + db_sec_size(db) < db_max_size(db)) {
-            new_sec_addr = sector->addr + db_sec_size(db);
-        }
-        else if (db->rollover) {
-            new_sec_addr = 0;
-        } else {
-            /* not rollover */
-            return FDB_SAVED_FULL;
-        }
-        read_sector_info(db, new_sec_addr, &db->cur_sec, false);
-        if (sector->status != FDB_SECTOR_STORE_EMPTY) {
-            /* calculate the oldest sector address */
-            if (new_sec_addr + db_sec_size(db) < db_max_size(db)) {
-                db_oldest_addr(db) = new_sec_addr + db_sec_size(db);
-            } else {
-                db_oldest_addr(db) = 0;
-            }
-            format_sector(db, new_sec_addr);
-            read_sector_info(db, new_sec_addr, &db->cur_sec, false);
-        }
-    } else if (sector->status == FDB_SECTOR_STORE_FULL) {
-        /* database full */
-        return FDB_SAVED_FULL;
     }
 
     if (sector->status == FDB_SECTOR_STORE_EMPTY) {

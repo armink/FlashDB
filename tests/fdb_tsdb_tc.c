@@ -691,11 +691,7 @@ static void test_fdb_github_issue_291(void)
     fdb_tsdb_control((fdb_tsdb_t)&issue_291_tsdb, FDB_TSDB_CTRL_SET_ROLLOVER, &rollover);
     uassert_true(fdb_tsl_append(&issue_291_tsdb, fdb_blob_make(&blob, payload, sizeof(payload))) == FDB_SAVED_FULL);
     uassert_true(fdb_tsl_query_count(&issue_291_tsdb, 0, INT32_MAX, FDB_TSL_WRITE) == written);
-    /*
-     * Appending with rollover enabled is not covered here: update_sec_status()
-     * still short-circuits on a FULL current sector, which is a separate issue
-     * from the invalid cur_sector this fix addresses.
-     */
+    /* Enabling rollover on the full database is covered by issue #451. */
 
     uassert_true(fdb_tsdb_deinit(&issue_291_tsdb) == FDB_NO_ERR);
 }
